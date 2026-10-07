@@ -10,6 +10,24 @@ or inherited environment variables, as a non-root user with reduced
 capabilities and CPU, memory, process, and time limits. The original repository
 fingerprint is checked again after the clone is destroyed.
 
+`--verification-snapshot cow_auto` is an opt-in macOS experiment. For a clean
+checkout already at `base_commit` on the same filesystem, it uses `clonefile`
+to make an independent copy-on-write sandbox, including its Git metadata.
+It never hard-links files. Dirty checkouts, unsupported filesystems, and
+snapshot errors fall back to the existing `git clone --no-hardlinks` path;
+`sandbox_metrics.json` records the actual method and reason. The default is
+`git_clone`. The evaluation runner accepts the same flag and includes it in
+the configuration hash, so `--resume` cannot mix the two modes.
+
+Each RCA run writes `sandbox_metrics.json`, including setup/cleanup time,
+observed filesystem free-space deltas, fallback, setup failure, and source
+immutability. Evaluation `metrics.json` and `report.md` aggregate setup P50/P95,
+setup disk delta P50, fallbacks, and failures. Disk deltas are *volume-wide
+observations at checkpoints*, not exact per-sandbox allocation or true peaks;
+measure them on an otherwise idle, isolated volume. Compare matched cases
+with the same image and verification commands, then inspect total case latency
+and verification outcomes before treating the snapshot as an improvement.
+
 For SWE-bench evaluation, `python -m evaluation.runner` derives the official
 `swebench/sweb.eval.x86_64.<instance_id>:latest` reference (replacing `__`
 with `_1776_`). It inspects a local image first and pulls only that derived

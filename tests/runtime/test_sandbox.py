@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -16,6 +17,7 @@ from roottrace.runtime.sandbox import (
     _classify_pytest_result,
     _record_test_events,
 )
+from roottrace.runtime.snapshot import cow_available
 from roottrace.runtime.workspace import capture_repository_fingerprint
 
 
@@ -52,6 +54,34 @@ def test_sandbox_reproduces_base_commit_bug(git_repo, tmp_path: Path) -> None:
         calc = (sandbox.work_root / "pkg" / "calc.py").read_text(encoding="utf-8")
         assert "return a + b  # bug" in calc
         assert sandbox.head_sha == git_repo.base_sha
+
+
+@pytest.mark.skipif(not cow_available(), reason="macOS clonefile is unavailable")
+def test_cow_snapshot_is_independent_and_measured(git_repo, tmp_path: Path) -> None:
+    before = capture_repository_fingerprint(git_repo.repo)
+    metrics_path = tmp_path / "sandbox_metrics.json"
+    with RuntimeVerificationSandbox(
+        git_repo.repo, base_commit=git_repo.head_sha, work_dir=tmp_path,
+        snapshot_method="cow_auto", metrics_path=metrics_path,
+    ) as sandbox:
+        assert sandbox.metrics.actual_method == "cow_clonefile"
+        _write(sandbox.work_root, "pkg/calc.py", "changed only in sandbox\n")
+        assert (git_repo.repo / "pkg/calc.py").read_text() != "changed only in sandbox\n"
+    metrics = json.loads(metrics_path.read_text())
+    assert metrics["source_unchanged"] is True
+    assert metrics["setup_seconds"] >= 0
+    assert metrics["cleanup_seconds"] >= 0
+    assert metrics["setup_disk_delta_bytes"] is not None
+    assert before == capture_repository_fingerprint(git_repo.repo)
+
+
+def test_cow_mode_falls_back_for_dirty_source(git_repo, tmp_path: Path) -> None:
+    _write(git_repo.repo, "untracked-secret.txt", "not copied\n")
+    with RuntimeVerificationSandbox(
+        git_repo.repo, work_dir=tmp_path, snapshot_method="cow_auto",
+    ) as sandbox:
+        assert sandbox.metrics.actual_method == "git_clone"
+        assert not (sandbox.work_root / "untracked-secret.txt").exists()
 
 
 @pytest.mark.parametrize(
@@ -273,6 +303,7 @@ def test_sandbox_clone_failure_reports_git_error_and_cleans_up(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     before = capture_repository_fingerprint(git_repo.repo)
+    metrics_path = tmp_path / "sandbox_metrics.json"
     real_run = subprocess.run
 
     def fail_clone(argv, **kwargs):
@@ -288,7 +319,7 @@ def test_sandbox_clone_failure_reports_git_error_and_cleans_up(
 
     monkeypatch.setattr(subprocess, "run", fail_clone)
     with pytest.raises(SandboxSetupError, match="No space left on device") as error:
-        RuntimeVerificationSandbox(git_repo.repo, work_dir=tmp_path)
+        RuntimeVerificationSandbox(git_repo.repo, work_dir=tmp_path, metrics_path=metrics_path)
 
     message = str(error.value)
     assert "exit=128" in message
@@ -298,6 +329,7 @@ def test_sandbox_clone_failure_reports_git_error_and_cleans_up(
     assert str(git_repo.repo) not in message
     assert str(tmp_path) not in message
     assert not list(tmp_path.glob("roottrace-sandbox-*"))
+    assert json.loads(metrics_path.read_text())["setup_status"] == "error"
     assert capture_repository_fingerprint(git_repo.repo) == before
 
 

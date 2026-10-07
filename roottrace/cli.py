@@ -98,6 +98,7 @@ def add_rca_subparser(subparsers: Any) -> None:
     parser.add_argument("--repo", required=True, help="Path to the target repository")
     parser.add_argument("--verification-image", help="Local Docker image for isolated verification")
     parser.add_argument("--verification-backend", choices=("docker", "host"), default="docker")
+    parser.add_argument("--verification-snapshot", choices=("git_clone", "cow_auto"), default="git_clone")
     parser.add_argument("--verification-image-map", type=Path, help="SWE-bench instance image mapping JSON")
     parser.add_argument("--verification-requirements", type=Path, help="Hash-pinned requirements file")
     parser.add_argument("--verification-index-url", help="HTTPS index for controlled wheel download")
@@ -204,6 +205,7 @@ def run_rca_command(args: argparse.Namespace) -> int:
             provider_factory=provider_factory,
             log_sources=log_sources,
             verification_backend=args.verification_backend,
+            verification_snapshot=args.verification_snapshot,
             verification_image=getattr(args, "verification_image", None),
             verification_image_map=getattr(args, "verification_image_map", None),
             verification_requirements=getattr(args, "verification_requirements", None),
@@ -296,6 +298,7 @@ def run_rca_pipeline(
     retrieval_mode: str = "off",
     history_excluded_ids: frozenset[str] = frozenset(),
     verification_backend: str = "docker",
+    verification_snapshot: str = "git_clone",
     verification_image: str | None = None,
     verification_image_map: Path | None = None,
     verification_swebench_auto: bool = False,
@@ -382,6 +385,7 @@ def run_rca_pipeline(
             work_dir=output,
             docker_environment=environment,
             unavailable_reason=environment_error,
+            snapshot_method=verification_snapshot,
         )
     except SandboxSetupError as exc:
         reason = str(exc)
@@ -495,6 +499,7 @@ def _run_verification(
     work_dir: Path | None = None,
     docker_environment: DockerEnvironment | None = None,
     unavailable_reason: str | None = None,
+    snapshot_method: str = "git_clone",
 ) -> VerificationRun:
     sandbox = RuntimeVerificationSandbox(
         repo,
@@ -502,6 +507,8 @@ def _run_verification(
         work_dir=work_dir,
         docker_environment=docker_environment,
         unavailable_reason=unavailable_reason,
+        snapshot_method=snapshot_method,
+        metrics_path=work_dir / "sandbox_metrics.json" if work_dir is not None else None,
     )
     try:
         return RuntimeTestVerifier(sandbox).verify(graph)

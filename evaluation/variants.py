@@ -120,6 +120,7 @@ class AblationConfig(BaseModel):
     verification_index_url_sha256: str | None = None
     verification_preparation_timeout_seconds: int = Field(default=900, ge=1)
     verification_wait_seconds: int = Field(default=120, ge=1)
+    verification_snapshot: Literal["git_clone", "cow_auto"] = "git_clone"
 
     @field_validator("variant")
     @classmethod

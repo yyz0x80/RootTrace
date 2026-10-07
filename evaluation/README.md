@@ -91,6 +91,7 @@ Useful controls include:
 --verification-image-map PATH   override automatic official image selection
 --verification-requirements PATH  hash-pinned universal-wheel dependency lock
 --verification-index-url URL    HTTPS package index for that lock
+--verification-snapshot MODE     git_clone (default) or cow_auto on macOS
 ```
 
 Before a development-subset run, validate its inputs without model calls:

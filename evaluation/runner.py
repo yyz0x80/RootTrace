@@ -66,6 +66,7 @@ from roottrace.diagnostics import (
 )
 from roottrace.evidence.schema import AgentRole
 from roottrace.incident.schema import IncidentInput
+from roottrace.runtime.sandbox import SandboxMetrics
 
 DEFAULT_DATA_ROOT = Path.home() / "Datasets" / "roottrace-swebench"
 OUTPUT_ROOT = Path("output")
@@ -145,6 +146,7 @@ class InProcessRootTraceClient:
         verification_index_url: str | None = None,
         verification_preparation_timeout_seconds: int = 900,
         verification_wait_seconds: int = 120,
+        verification_snapshot: str = "git_clone",
     ) -> None:
         self._enabled_roles = enabled_roles
         self._retrieval_mode = retrieval_mode
@@ -159,6 +161,7 @@ class InProcessRootTraceClient:
         self._verification_index_url = verification_index_url
         self._verification_preparation_timeout_seconds = verification_preparation_timeout_seconds
         self._verification_wait_seconds = verification_wait_seconds
+        self._verification_snapshot = verification_snapshot
 
     def run(
         self,
@@ -193,6 +196,7 @@ class InProcessRootTraceClient:
                 retrieval_mode=self._retrieval_mode,
                 history_excluded_ids=self._history_excluded_ids,
                 verification_backend="docker",
+                verification_snapshot=self._verification_snapshot,
                 verification_image_map=self._verification_image_map,
                 verification_swebench_auto=self._verification_swebench_auto,
                 verification_pull_missing=self._verification_pull_missing,
@@ -356,6 +360,11 @@ def _run_case(
     # Gold is read only after the RootTrace run has completed.
     gold_files = gold_store.gold_files(case.instance_id)
     predicted = extract_predicted_files(outcome.report)
+    sandbox_path = root_trace_out / "sandbox_metrics.json"
+    sandbox = (
+        SandboxMetrics.model_validate_json(sandbox_path.read_text(encoding="utf-8"))
+        if sandbox_path.is_file() else None
+    )
     diagnostics = list(outcome.diagnostics)
     if outcome.status == "error":
         diagnostics = merge_diagnostics(
@@ -380,6 +389,7 @@ def _run_case(
         prompt_tokens=outcome.prompt_tokens,
         completion_tokens=outcome.completion_tokens,
         reasoning_tokens=outcome.reasoning_tokens,
+        sandbox=sandbox,
     )
     usage = None
     if (
@@ -409,6 +419,7 @@ def _run_case(
         latency_seconds=outcome.latency_seconds,
         llm_calls=outcome.llm_calls,
         usage=usage,
+        sandbox=sandbox,
         artifacts=_list_artifacts(root_trace_out),
     )
 
@@ -606,6 +617,7 @@ def _build_ablation_config(
         args, "verification_preparation_timeout", 900,
     )
     base["verification_wait_seconds"] = getattr(args, "verification_wait_seconds", 120)
+    base["verification_snapshot"] = getattr(args, "verification_snapshot", "git_clone")
     return AblationConfig(**base)
 
 
@@ -682,6 +694,7 @@ def _make_run_client(
         verification_index_url=verification_index_url,
         verification_preparation_timeout_seconds=config.verification_preparation_timeout_seconds,
         verification_wait_seconds=config.verification_wait_seconds,
+        verification_snapshot=config.verification_snapshot,
     )
 
 
@@ -770,6 +783,7 @@ def run_from_args(
         config_hash=ablation.config_hash(),
         budgets=ablation.budgets.model_dump(mode="json"),
         history_corpus=ablation.history_corpus,
+        verification_snapshot=ablation.verification_snapshot,
         root_trace_mode=(
             "deterministic_baseline" if settings.deterministic else "in_process"
         ),
@@ -913,6 +927,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--verification-wait-seconds", type=_positive_int, default=120,
         help="seconds to wait for preparation after RCA investigation",
+    )
+    parser.add_argument(
+        "--verification-snapshot", choices=("git_clone", "cow_auto"),
+        default="git_clone", help="disposable verification worktree method",
     )
     parser.add_argument(
         "--gold-path",

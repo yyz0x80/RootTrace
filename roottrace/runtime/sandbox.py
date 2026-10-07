@@ -18,6 +18,7 @@ the original target fingerprint is re-checked at teardown.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -33,7 +34,10 @@ from pathlib import Path, PurePosixPath
 from typing import Self
 from xml.etree import ElementTree
 
+from pydantic import BaseModel, Field
+
 from roottrace.runtime.docker import DockerEnvironment
+from roottrace.runtime.snapshot import clone_tree, cow_available
 from roottrace.runtime.workspace import (
     RepositoryFingerprint,
     assert_fingerprint_unchanged,
@@ -87,6 +91,21 @@ class PytestExecutionClassification(str, Enum):
 
 class SandboxSetupError(RuntimeError):
     """The disposable verification repository could not be prepared."""
+
+
+class SandboxMetrics(BaseModel):
+    """Per-run observations; filesystem deltas need an otherwise idle volume."""
+
+    requested_method: str
+    actual_method: str | None = None
+    fallback_reason: str | None = None
+    setup_status: str = "pending"
+    setup_seconds: float | None = Field(default=None, ge=0)
+    cleanup_seconds: float | None = Field(default=None, ge=0)
+    setup_disk_delta_bytes: int | None = None
+    observed_peak_disk_delta_bytes: int | None = None
+    cleanup_disk_delta_bytes: int | None = None
+    source_unchanged: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -428,7 +447,11 @@ class RuntimeVerificationSandbox:
         work_dir: str | Path | None = None,
         docker_environment: DockerEnvironment | None = None,
         unavailable_reason: str | None = None,
+        snapshot_method: str = "git_clone",
+        metrics_path: Path | None = None,
     ) -> None:
+        if snapshot_method not in {"git_clone", "cow_auto"}:
+            raise ValueError("snapshot_method must be git_clone or cow_auto")
         self.repo = Path(repo).resolve()
         self._require_git_repo(self.repo)
         if base_commit is not None and not _VALID_REVISION.fullmatch(base_commit):
@@ -436,6 +459,9 @@ class RuntimeVerificationSandbox:
         self.base_commit = base_commit
         self.docker_environment = docker_environment
         self.unavailable_reason = unavailable_reason
+        self.snapshot_method = snapshot_method
+        self.metrics_path = metrics_path
+        self.metrics = SandboxMetrics(requested_method=snapshot_method)
         self.before: RepositoryFingerprint = capture_repository_fingerprint(self.repo)
         parent = (
             Path(work_dir).resolve()
@@ -452,16 +478,92 @@ class RuntimeVerificationSandbox:
         self._junit_path = self._root / "results" / _JUNIT_XML_NAME
         self.head_sha = ""
         self.closed = False
+        self._initial_free_bytes = self._free_bytes()
+        started = time.monotonic()
         try:
-            self._clone_and_checkout()
+            self._prepare_worktree()
+            self.metrics.setup_status = "completed"
         except Exception:
+            self._record_disk_sample()
             shutil.rmtree(self._root, ignore_errors=True)
             self.closed = True
-            assert_fingerprint_unchanged(
-                self.before,
-                capture_repository_fingerprint(self.repo),
+            self.metrics.setup_status = "error"
+            self.metrics.setup_seconds = time.monotonic() - started
+            self.metrics.source_unchanged = (
+                self.before == capture_repository_fingerprint(self.repo)
             )
+            self._write_metrics()
+            assert_fingerprint_unchanged(self.before, capture_repository_fingerprint(self.repo))
             raise
+        self.metrics.setup_seconds = time.monotonic() - started
+        self._record_disk_sample()
+
+    def _free_bytes(self) -> int | None:
+        try:
+            return shutil.disk_usage(self._root.parent).free
+        except OSError:
+            return None
+
+    def _record_disk_sample(self) -> None:
+        current = self._free_bytes()
+        if current is None or self._initial_free_bytes is None:
+            return
+        delta = self._initial_free_bytes - current
+        if self.metrics.setup_disk_delta_bytes is None:
+            self.metrics.setup_disk_delta_bytes = delta
+        self.metrics.observed_peak_disk_delta_bytes = max(
+            self.metrics.observed_peak_disk_delta_bytes or 0, delta,
+        )
+
+    def _write_metrics(self) -> None:
+        if self.metrics_path is None:
+            return
+        self.metrics_path.write_text(
+            self.metrics.model_dump_json(indent=2) + "\n", encoding="utf-8",
+        )
+
+    def _cow_ineligibility(self) -> str | None:
+        if not cow_available():
+            return "clonefile_unavailable"
+        if self.repo.stat().st_dev != self._root.stat().st_dev:
+            return "different_filesystem"
+        try:
+            head = self._run_setup_git(
+                ["git", "rev-parse", "HEAD"], cwd=self.repo, timeout=30,
+            ).strip()
+            if self.base_commit is not None and not head.startswith(self.base_commit):
+                return "base_commit_mismatch"
+            status = self._run_setup_git(
+                ["git", "status", "--porcelain", "--ignored", "--untracked-files=all"],
+                cwd=self.repo, timeout=30,
+            )
+        except SandboxSetupError:
+            return "source_check_failed"
+        if status.strip():
+            return "source_not_clean"
+        return None
+
+    def _prepare_worktree(self) -> None:
+        if self.snapshot_method == "cow_auto":
+            self.metrics.fallback_reason = self._cow_ineligibility()
+            if self.metrics.fallback_reason is None:
+                try:
+                    clone_tree(self.repo, self.work_root)
+                    self.metrics.actual_method = "cow_clonefile"
+                    self.head_sha = self._run_setup_git(
+                        ["git", "rev-parse", "HEAD"], cwd=self.work_root, timeout=30,
+                    ).strip()
+                    return
+                except (OSError, shutil.Error, SandboxSetupError) as exc:
+                    if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+                        raise SandboxSetupError("verification sandbox snapshot ran out of disk space") from exc
+                    self.metrics.fallback_reason = (
+                        f"snapshot_failed_errno_{exc.errno}"
+                        if isinstance(exc, OSError) else "snapshot_failed"
+                    )
+                shutil.rmtree(self.work_root, ignore_errors=True)
+        self.metrics.actual_method = "git_clone"
+        self._clone_and_checkout()
 
     @staticmethod
     def _require_git_repo(repo: Path) -> None:
@@ -615,6 +717,7 @@ class RuntimeVerificationSandbox:
                 env=env,
             )
         except (subprocess.TimeoutExpired, OSError) as exc:
+            self._record_disk_sample()
             if container_name is not None:
                 subprocess.run(
                     ["docker", "rm", "-f", container_name],
@@ -648,6 +751,7 @@ class RuntimeVerificationSandbox:
                 ),
             )
         duration = time.monotonic() - started
+        self._record_disk_sample()
         raw_stdout = _text_output(result.stdout)
         event_error = None
         if self.docker_environment is not None:
@@ -749,11 +853,19 @@ class RuntimeVerificationSandbox:
         """Destroy the disposable copy and prove the target is unchanged."""
         if self.closed:
             return
+        started = time.monotonic()
+        self._record_disk_sample()
         try:
             shutil.rmtree(self._root)
         finally:
             self.closed = True
+            self.metrics.cleanup_seconds = time.monotonic() - started
+            free_after = self._free_bytes()
+            if free_after is not None and self._initial_free_bytes is not None:
+                self.metrics.cleanup_disk_delta_bytes = self._initial_free_bytes - free_after
         after = capture_repository_fingerprint(self.repo)
+        self.metrics.source_unchanged = self.before == after
+        self._write_metrics()
         assert_fingerprint_unchanged(self.before, after)
 
     def __enter__(self) -> Self:
