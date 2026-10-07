@@ -46,6 +46,7 @@ MAX_COMMAND_OUTPUT_CHARS = 200_000
 MAX_JUNIT_XML_BYTES = 1_000_000
 MAX_COMMAND_TOKENS = 100
 MAX_COMMAND_CHARS = 10_000
+MAX_SETUP_ERROR_CHARS = 300
 
 _JUNIT_XML_NAME = "pytest-results.xml"
 _EVENT_PREFIX = "ROOTTRACE_TEST_EVENT:"
@@ -82,6 +83,10 @@ class PytestExecutionClassification(str, Enum):
     NO_TESTS = "no_tests"
     INVALID_RESULT = "invalid_result"
     TIMEOUT = "timeout"
+
+
+class SandboxSetupError(RuntimeError):
+    """The disposable verification repository could not be prepared."""
 
 
 @dataclass(frozen=True)
@@ -437,7 +442,12 @@ class RuntimeVerificationSandbox:
             if work_dir is not None
             else Path(tempfile.gettempdir())
         )
-        self._root = Path(tempfile.mkdtemp(prefix="roottrace-sandbox-", dir=parent))
+        try:
+            self._root = Path(tempfile.mkdtemp(prefix="roottrace-sandbox-", dir=parent))
+        except OSError as exc:
+            raise SandboxSetupError(
+                f"verification sandbox directory creation failed (errno={exc.errno})"
+            ) from exc
         self.work_root = (self._root / "work").resolve()
         self._junit_path = self._root / "results" / _JUNIT_XML_NAME
         self.head_sha = ""
@@ -447,6 +457,10 @@ class RuntimeVerificationSandbox:
         except Exception:
             shutil.rmtree(self._root, ignore_errors=True)
             self.closed = True
+            assert_fingerprint_unchanged(
+                self.before,
+                capture_repository_fingerprint(self.repo),
+            )
             raise
 
     @staticmethod
@@ -466,31 +480,62 @@ class RuntimeVerificationSandbox:
             raise ValueError(f"target is not a valid git repository: {repo}")
 
     def _clone_and_checkout(self) -> None:
-        subprocess.run(
+        self._run_setup_git(
             ["git", "clone", "--quiet", "--no-hardlinks", str(self.repo), str(self.work_root)],
-            capture_output=True,
-            text=True,
             timeout=120,
-            check=True,
         )
         if self.base_commit is not None:
-            subprocess.run(
+            self._run_setup_git(
                 ["git", "checkout", "--quiet", self.base_commit],
                 cwd=self.work_root,
-                capture_output=True,
-                text=True,
                 timeout=60,
-                check=True,
             )
-        head = subprocess.run(
+        self.head_sha = self._run_setup_git(
             ["git", "rev-parse", "HEAD"],
             cwd=self.work_root,
-            capture_output=True,
-            text=True,
             timeout=30,
-            check=True,
-        )
-        self.head_sha = head.stdout.strip()
+        ).strip()
+
+    def _run_setup_git(
+        self,
+        argv: list[str],
+        *,
+        timeout: int,
+        cwd: Path | None = None,
+    ) -> str:
+        stage = argv[1]
+        try:
+            result = subprocess.run(
+                argv,
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise SandboxSetupError(
+                f"verification sandbox git {stage} timed out after {timeout}s"
+            ) from exc
+        except OSError as exc:
+            raise SandboxSetupError(
+                f"verification sandbox git {stage} could not start (errno={exc.errno})"
+            ) from exc
+        if result.returncode != 0:
+            detail = self._sanitize_output(
+                (result.stderr or result.stdout).strip()
+            ) or "Git produced no diagnostic output"
+            detail = detail.replace("\n", " ")[:MAX_SETUP_ERROR_CHARS]
+            try:
+                free_mib = shutil.disk_usage(self._root).free // (1024 * 1024)
+                disk_detail = f", free_disk_mib={free_mib}"
+            except OSError:
+                disk_detail = ", free_disk_mib=unknown"
+            raise SandboxSetupError(
+                f"verification sandbox git {stage} failed "
+                f"(exit={result.returncode}{disk_detail}): {detail}"
+            )
+        return result.stdout
 
     def run(
         self,

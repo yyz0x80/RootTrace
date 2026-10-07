@@ -21,6 +21,7 @@ from roottrace.github import parse_github_resource_url
 from roottrace.incident.loader import load_incident
 from roottrace.llm.schema import AssistantTurn, ToolCall
 from roottrace.reporting.renderer import render_rca_markdown
+from roottrace.runtime.sandbox import RuntimeVerificationSandbox, SandboxSetupError
 from roottrace.runtime.workspace import capture_repository_fingerprint
 
 
@@ -462,6 +463,48 @@ def test_missing_docker_image_keeps_report_and_records_unverified(
     assert environment["image_digest"] is None
     assert "no valid verification image" in environment["preparation_error"]
     assert (output / "rca_report.json").is_file()
+
+
+def test_sandbox_setup_failure_keeps_uncertain_report(
+    git_repo, tmp_path: Path, monkeypatch,
+) -> None:
+    def fail_clone(self):
+        raise SandboxSetupError(
+            "verification sandbox git clone failed "
+            "(exit=128, free_disk_mib=0): No space left on device"
+        )
+
+    monkeypatch.setattr(RuntimeVerificationSandbox, "_clone_and_checkout", fail_clone)
+    issue, ci_log = _issue_files(git_repo, tmp_path)
+    loaded = load_incident(issue, git_repo.repo, ci_log_path=ci_log)
+    payload = json.loads(_report_json())
+    payload["conclusion"] = "insufficient_evidence"
+    payload["ranked_causes"] = []
+    payload["causal_chain"] = []
+    payload["fix_recommendation"] = None
+    output = tmp_path / "sandbox-failed"
+    before = capture_repository_fingerprint(git_repo.repo)
+
+    result = run_rca_pipeline(
+        loaded, git_repo.repo, output,
+        provider_factory=_scripted_factory([json.dumps(payload)]),
+        log_sources={"ci.log": ci_log},
+        verification_backend="host",
+    )
+
+    assert result.report.conclusion.value == "insufficient_evidence"
+    assert result.verification.results[0].outcome.value == "unverified"
+    assert result.verification.results[0].evidence_ids == []
+    assert result.verification.evidence == []
+    assert result.verification.graph.hypotheses[0].disposition.value == "unverified"
+    assert "No space left on device" in result.verification.results[0].output_excerpt
+    summary = json.loads((output / "run_summary.json").read_text())
+    assert any(
+        item["code"] == "verification.sandbox_setup_failed"
+        for item in summary["diagnostics"]
+    )
+    assert (output / "rca_report.json").is_file()
+    assert capture_repository_fingerprint(git_repo.repo) == before
 
 
 def test_failed_pytest_bootstrap_keeps_report_and_records_unverified(

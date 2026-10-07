@@ -40,7 +40,12 @@ from roottrace.artifacts import (
     ARTIFACT_VERIFICATION,
     ArtifactWriter,
 )
-from roottrace.diagnostics import merge_diagnostics, project_diagnostics
+from roottrace.diagnostics import (
+    DiagnosticSeverity,
+    PipelineDiagnostic,
+    merge_diagnostics,
+    project_diagnostics,
+)
 from roottrace.evidence.graph import EvidenceGraph
 from roottrace.evidence.schema import AgentRole
 from roottrace.github import (
@@ -62,9 +67,11 @@ from roottrace.runtime.docker import (
     DockerEnvironmentPreparer,
     EnvironmentPreparationError,
 )
+from roottrace.runtime.sandbox import SandboxSetupError
 from roottrace.tools import RcaToolRegistry
 from roottrace.tracing import TraceEvent, TraceWriter
 from roottrace.verification import RuntimeTestVerifier, VerificationRun
+from roottrace.verification.verifier import unavailable_verification
 
 _TRACE_STAGE = "RCA"
 _RUN_SUMMARY = "run_summary.json"
@@ -367,14 +374,35 @@ def run_rca_pipeline(
 
     trace = TraceWriter(output / _EXECUTION_TRACE)
     _trace(trace, incident.id, "verification_start", run_result)
-    verification = _run_verification(
-        repo_path,
-        loaded,
-        run_result.graph,
-        work_dir=output,
-        docker_environment=environment,
-        unavailable_reason=environment_error,
-    )
+    try:
+        verification = _run_verification(
+            repo_path,
+            loaded,
+            run_result.graph,
+            work_dir=output,
+            docker_environment=environment,
+            unavailable_reason=environment_error,
+        )
+    except SandboxSetupError as exc:
+        reason = str(exc)
+        verification = unavailable_verification(run_result.graph, reason)
+        diagnostics = merge_diagnostics(
+            run_result.diagnostics,
+            [
+                PipelineDiagnostic(
+                    code="verification.sandbox_setup_failed",
+                    stage="verification",
+                    severity=DiagnosticSeverity.RECOVERABLE,
+                    message=reason[:500],
+                )
+            ],
+        )
+        run_result = run_result.model_copy(
+            update={
+                "diagnostics": diagnostics,
+                "errors": project_diagnostics(diagnostics),
+            }
+        )
     _trace(trace, incident.id, "verification_end", run_result)
 
     _trace(trace, incident.id, "synthesis_start", run_result)

@@ -12,6 +12,7 @@ import pytest
 from roottrace.runtime.sandbox import (
     PytestExecutionClassification,
     RuntimeVerificationSandbox,
+    SandboxSetupError,
     _classify_pytest_result,
     _record_test_events,
 )
@@ -264,6 +265,40 @@ def test_sandbox_validation_errors(git_repo, tmp_path: Path) -> None:
         RuntimeVerificationSandbox(git_repo.repo, base_commit="--reset", work_dir=tmp_path)
     with pytest.raises(ValueError):
         RuntimeVerificationSandbox(tmp_path / "not-a-git-repo", work_dir=tmp_path)
+
+
+def test_sandbox_clone_failure_reports_git_error_and_cleans_up(
+    git_repo,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    before = capture_repository_fingerprint(git_repo.repo)
+    real_run = subprocess.run
+
+    def fail_clone(argv, **kwargs):
+        if argv[:2] == ["git", "clone"]:
+            return subprocess.CompletedProcess(
+                argv,
+                128,
+                "",
+                f"fatal: could not copy {git_repo.repo} to {argv[-1]}: "
+                "No space left on device\n",
+            )
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fail_clone)
+    with pytest.raises(SandboxSetupError, match="No space left on device") as error:
+        RuntimeVerificationSandbox(git_repo.repo, work_dir=tmp_path)
+
+    message = str(error.value)
+    assert "exit=128" in message
+    assert "free_disk_mib=" in message
+    assert "<target>" in message
+    assert "<sandbox>" in message
+    assert str(git_repo.repo) not in message
+    assert str(tmp_path) not in message
+    assert not list(tmp_path.glob("roottrace-sandbox-*"))
+    assert capture_repository_fingerprint(git_repo.repo) == before
 
 
 def test_sandbox_rejects_run_after_close(git_repo, tmp_path: Path) -> None:
