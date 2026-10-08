@@ -588,6 +588,35 @@ def test_run_rca_pipeline_persists_synthesis_degradation_diagnostic(
     ]
 
 
+def test_run_rca_pipeline_filters_untracked_top_k_locations(
+    git_repo, tmp_path: Path,
+) -> None:
+    issue, ci_log = _issue_files(git_repo, tmp_path)
+    loaded = load_incident(issue, git_repo.repo, ci_log_path=ci_log)
+    payload = json.loads(_report_json())
+    payload["top_k_locations"] = [
+        {"path": ".pkg/calc.py"},
+        {"path": "tests/test_calc.py"},
+        {"path": "pkg/calc.py"},
+    ]
+    output = tmp_path / "filtered-locations"
+
+    result = run_rca_pipeline(
+        loaded, git_repo.repo, output,
+        provider_factory=_scripted_factory([json.dumps(payload)]),
+        verification_backend="host",
+        log_sources={"ci.log": ci_log},
+    )
+
+    assert [loc.path for loc in result.report.top_k_locations] == ["pkg/calc.py"]
+    persisted = json.loads((output / "rca_report.json").read_text())
+    assert [loc["path"] for loc in persisted["top_k_locations"]] == ["pkg/calc.py"]
+    assert any(
+        diagnostic.code == "synthesis.invalid_location"
+        for diagnostic in result.run.diagnostics
+    )
+
+
 def test_invalid_final_synthesis_preserves_verification_in_degraded_report(
     git_repo, tmp_path: Path,
 ) -> None:

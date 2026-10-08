@@ -65,6 +65,7 @@ from roottrace.diagnostics import (
     project_diagnostics,
 )
 from roottrace.evidence.schema import AgentRole
+from roottrace.incident.builder import list_tracked_source_files
 from roottrace.incident.schema import IncidentInput
 from roottrace.runtime.sandbox import SandboxMetrics
 
@@ -284,7 +285,9 @@ def _clean_predicted_path(value: str) -> str | None:
     return "/".join(parts)
 
 
-def extract_predicted_files(report: dict | None) -> list[str]:
+def extract_predicted_files(
+    report: dict | None, *, allowed_files: frozenset[str] | None = None,
+) -> list[str]:
     """Extract ordered predicted source files from an RCA report."""
     if not isinstance(report, dict):
         return []
@@ -301,6 +304,8 @@ def extract_predicted_files(report: dict | None) -> list[str]:
             continue
         path = _clean_predicted_path(raw)
         if path is None or path in seen:
+            continue
+        if allowed_files is not None and path not in allowed_files:
             continue
         seen.add(path)
         files.append(path)
@@ -367,13 +372,33 @@ def _run_case(
     )
     # Gold is read only after the RootTrace run has completed.
     gold_files = gold_store.gold_files(case.instance_id)
-    predicted = extract_predicted_files(outcome.report)
+    tracked_sources = frozenset(
+        list_tracked_source_files(workspace.repo, case.base_commit)
+    )
+    raw_predicted = extract_predicted_files(outcome.report)
+    predicted = extract_predicted_files(
+        outcome.report, allowed_files=tracked_sources,
+    )
     sandbox_path = root_trace_out / "sandbox_metrics.json"
     sandbox = (
         SandboxMetrics.model_validate_json(sandbox_path.read_text(encoding="utf-8"))
         if sandbox_path.is_file() else None
     )
     diagnostics = list(outcome.diagnostics)
+    rejected = [path for path in raw_predicted if path not in tracked_sources]
+    if rejected:
+        diagnostics = merge_diagnostics(
+            diagnostics,
+            [PipelineDiagnostic(
+                code="evaluation.invalid_location",
+                stage="evaluation",
+                severity=DiagnosticSeverity.RECOVERABLE,
+                message=(
+                    "Top-K locations are not tracked source files at base commit: "
+                    f"{str(rejected)[:400]}"
+                ),
+            )],
+        )
     if outcome.status == "error":
         diagnostics = merge_diagnostics(
             diagnostics,

@@ -57,6 +57,7 @@ from roottrace.github import (
     prepare_github_repository,
     resolve_default_branch_revision,
 )
+from roottrace.incident.builder import list_tracked_source_files
 from roottrace.incident.loader import LoadedIncident, load_incident
 from roottrace.llm.provider import create_provider_from_config
 from roottrace.llm.usage import UsageTracker
@@ -479,6 +480,34 @@ def run_rca_pipeline(
                 "errors": project_diagnostics(diagnostics),
             }
         )
+    tracked_sources = set(list_tracked_source_files(repo_path, incident.base_commit))
+    valid_locations = [
+        location for location in report.top_k_locations
+        if location.path in tracked_sources
+    ]
+    if len(valid_locations) != len(report.top_k_locations):
+        rejected = [
+            location.path for location in report.top_k_locations
+            if location.path not in tracked_sources
+        ]
+        report = report.model_copy(update={"top_k_locations": valid_locations})
+        diagnostics = merge_diagnostics(
+            run_result.diagnostics,
+            [PipelineDiagnostic(
+                code="synthesis.invalid_location",
+                stage="synthesis",
+                severity=DiagnosticSeverity.RECOVERABLE,
+                message=(
+                    "Top-K locations are not tracked source files at base commit: "
+                    f"{str(rejected)[:400]}"
+                ),
+                agent=AgentRole.LEAD,
+            )],
+        )
+        run_result = run_result.model_copy(update={
+            "diagnostics": diagnostics,
+            "errors": project_diagnostics(diagnostics),
+        })
     _trace(trace, incident.id, "synthesis_end", run_result)
 
     writer.write_model(ARTIFACT_RCA_REPORT, report)

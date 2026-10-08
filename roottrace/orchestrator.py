@@ -783,7 +783,7 @@ class RcaOrchestrator:
                     validate_test_command(
                         shlex.split(step.command),
                         repo_path,
-                        allowed_targets=frozenset(test_files),
+                        allowed_targets=frozenset(tracked_test_files),
                         require_existing=False,
                     )
             except ValueError as exc:

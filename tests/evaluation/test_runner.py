@@ -320,6 +320,30 @@ def test_runner_completes_cases_and_writes_artifacts(tmp_path) -> None:
     assert (output_dir / "report.md").is_file()
 
 
+def test_runner_filters_untracked_predictions_before_scoring(tmp_path) -> None:
+    data_root, _ = _setup_data(tmp_path)
+    output_dir = tmp_path / "out"
+    client = FakeRootTraceClient(predictions={
+        "acme__demo-1": [".pkg/mod.py", "pkg/mod.py"],
+        "acme__demo-2": ["pkg/future.py"],
+    })
+
+    assert run_from_args(_args(data_root, output_dir), client=client) == 0
+
+    first = CaseResult.model_validate_json(
+        (output_dir / "cases/acme__demo-1/result.json").read_text()
+    )
+    second = CaseResult.model_validate_json(
+        (output_dir / "cases/acme__demo-2/result.json").read_text()
+    )
+    assert first.predicted_files == ["pkg/mod.py"]
+    assert first.metrics.top_1_file_accuracy is True
+    assert second.predicted_files == []
+    assert second.metrics.invalid_output is True
+    assert any(d.code == "evaluation.invalid_location" for d in first.diagnostics)
+    assert any(d.code == "evaluation.invalid_location" for d in second.diagnostics)
+
+
 def test_reasoning_tokens_flow_into_case_and_aggregate_metrics(tmp_path) -> None:
     data_root, _ = _setup_data(tmp_path)
     output_dir = tmp_path / "out"

@@ -140,6 +140,12 @@ counts, and exact/null token-usage observations. These are file-localization
 metrics, not natural-language RCA accuracy. Missing usage remains `null` and
 is never treated as zero.
 
+Test commands are validated against the complete pytest-style test-file list
+tracked at the target base commit; the prompt receives only a ranked shortlist.
+Final Top-K predictions and evaluator scoring accept only non-test Python files
+tracked at that commit. Rejected paths are recorded as diagnostics, and a
+completed case with no valid prediction counts as an invalid output.
+
 The fixed development manifest can be selected reproducibly with
 `python -m evaluation.select_manifest`; see `--help` for the source
 dataset, smoke3 exclusion, seed, and output options.

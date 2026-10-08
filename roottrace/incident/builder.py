@@ -112,8 +112,8 @@ def _is_test_file(path: str) -> bool:
     return "tests" in normalized.parts or normalized.name.startswith("test_")
 
 
-def list_tracked_test_files(repo: str | Path, base_commit: str) -> list[str]:
-    """Return pytest-discoverable files tracked at the analyzed revision."""
+def list_tracked_python_files(repo: str | Path, base_commit: str) -> list[str]:
+    """Return Python files tracked at the analyzed revision, without a prompt cap."""
     result = subprocess.run(
         ["git", "ls-tree", "-r", "--name-only", validate_commit_sha(base_commit)],
         cwd=Path(repo).resolve(),
@@ -123,12 +123,32 @@ def list_tracked_test_files(repo: str | Path, base_commit: str) -> list[str]:
         check=False,
     )
     if result.returncode != 0:
-        raise ValueError("cannot list test files at the analyzed commit")
+        raise ValueError("cannot list Python files at the analyzed commit")
+    return sorted(path for path in result.stdout.splitlines() if path.endswith(".py"))
+
+
+def list_tracked_test_files(repo: str | Path, base_commit: str) -> list[str]:
+    """Return pytest-discoverable files tracked at the analyzed revision."""
     return [
-        path for path in sorted(result.stdout.splitlines())
+        path for path in list_tracked_python_files(repo, base_commit)
         if (PurePosixPath(path).name.startswith("test_")
             or PurePosixPath(path).name.endswith("_test.py"))
-        and path.endswith(".py")
+    ]
+
+
+def list_tracked_source_files(repo: str | Path, base_commit: str) -> list[str]:
+    """Return non-test Python source files tracked at the analyzed revision."""
+    return [
+        path for path in list_tracked_python_files(repo, base_commit)
+        if not any(
+            part in {"test", "tests", "testing", "testsuite", "testdata"}
+            for part in PurePosixPath(path).parts[:-1]
+        )
+        and not PurePosixPath(path).name.startswith(("test_", "tests_"))
+        and not PurePosixPath(path).name.endswith(("_test.py", "_tests.py"))
+        and PurePosixPath(path).name not in {
+            "test.py", "tests.py", "conftest.py", "test_runner.py",
+        }
     ]
 
 

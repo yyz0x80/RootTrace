@@ -24,6 +24,7 @@ from roottrace.evidence.schema import (
 from roottrace.history.schema import RetrievalHints, RetrievedCase
 from roottrace.incident.builder import (
     build_incident_context,
+    list_tracked_source_files,
     list_tracked_test_files,
 )
 from roottrace.incident.loader import LoadedIncident
@@ -701,6 +702,42 @@ def test_verification_test_files_come_from_analyzed_commit(git_repo) -> None:
 
     assert "tests/test_calc.py" in paths
     assert "tests/test_later.py" not in paths
+
+
+def test_tracked_source_files_exclude_tests_and_later_commits(git_repo) -> None:
+    later_source = git_repo.repo / "pkg/later.py"
+    later_source.write_text("VALUE = 1\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "add", "pkg/later.py"],
+        cwd=git_repo.repo, check=True, capture_output=True, timeout=30,
+    )
+    subprocess.run(
+        ["git", "commit", "-qm", "add later source"],
+        cwd=git_repo.repo, check=True, capture_output=True, timeout=30,
+    )
+    assert list_tracked_source_files(git_repo.repo, git_repo.base_sha) == [
+        "pkg/__init__.py", "pkg/calc.py",
+    ]
+
+
+def test_verification_accepts_tracked_test_outside_prompt_shortlist(
+    git_repo, tmp_path: Path, monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        "roottrace.orchestrator._rank_verification_test_files",
+        lambda *args: [],
+    )
+    orchestrator, providers = build_orchestrator(git_repo, tmp_path)
+
+    result = orchestrator.run(make_loaded(git_repo), git_repo.repo)
+
+    assert result.graph.hypotheses
+    assert not any(
+        diagnostic.code == "hypotheses.invalid_verification"
+        for diagnostic in result.diagnostics
+    )
+    hypothesis_prompt = providers["lead"].calls[1]["messages"][1]["content"]
+    assert '"paths": []' in hypothesis_prompt
 
 
 def test_verification_candidates_exclude_test_support_modules(git_repo) -> None:

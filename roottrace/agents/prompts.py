@@ -187,8 +187,9 @@ Rules:
 - Rank hypotheses from most to least likely.
 - Each hypothesis needs a bounded verification plan using only sandbox test
   commands of the form "python -m pytest <relative test target> [flags]".
-- Choose every test target from the EXISTING TEST FILES list in the user
-  message. Do not invent test files or propose creating them.
+- Prefer test targets from the suggested tracked test files in the user
+  message. A different target is allowed only if it is a real test file
+  tracked at the analyzed commit. Do not invent or propose creating files.
 - Set expect_failure to true when the verification command should exit
   non-zero to confirm the hypothesis (e.g., reproducing the reported failure
   on the analyzed commit). Set it to false when a passing command confirms the
@@ -281,7 +282,7 @@ def build_hypotheses_prompt(
         "evidence": evidence,
     }
     prompt = (
-        "\n\nEXISTING TEST FILES (repo-relative; select only from this list):\n"
+        "\n\nSUGGESTED TRACKED TEST FILES (repo-relative; shortlist):\n"
         + _bounded_json({"paths": test_files, "omitted": test_files_omitted})
         + "\n\nEVIDENCE GRAPH:\n"
         + _bounded_json(data)
