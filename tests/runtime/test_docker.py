@@ -193,6 +193,20 @@ def test_legacy_python_version_on_stderr_is_detected() -> None:
     assert DockerEnvironmentPreparer._python_version(result) == "Python 3.6.13"
 
 
+def test_pytest_preflight_avoids_image_repository_workdir(monkeypatch) -> None:
+    preparer = DockerEnvironmentPreparer(
+        image="example:latest", platform_name="linux/amd64",
+    )
+
+    def fake_run(argv, **kwargs):
+        assert argv[argv.index("--workdir") + 1] == "/tmp"
+        assert argv[-3:] == ["-m", "pytest", "--version"]
+        return subprocess.CompletedProcess(argv, 0, "pytest 7.4.0\n", "")
+
+    monkeypatch.setattr(preparer, "_run", fake_run)
+    preparer._check_pytest("sha256:" + "a" * 64)
+
+
 def test_missing_swebench_image_without_pull_is_explicit(monkeypatch) -> None:
     def fake_run(argv, **kwargs):
         return subprocess.CompletedProcess(argv, 1, "", "No such image")

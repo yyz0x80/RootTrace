@@ -204,6 +204,7 @@ class DockerEnvironmentPreparer:
                 "no-new-privileges", "--pids-limit", "64", "--memory", "512m",
                 "--cpus", "1", "--platform", self.platform_name,
                 "--tmpfs", "/tmp:rw,nosuid,nodev,size=128m",
+                "--workdir", "/tmp",
                 "--env", "HOME=/tmp", "--env", "PYTHONDONTWRITEBYTECODE=1",
                 "--env", "PYTHONPATH=/roottrace-deps",
                 *(["--env", f"PATH={self.execution_path}"] if self.execution_path else []),
