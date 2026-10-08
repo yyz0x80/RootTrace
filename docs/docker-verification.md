@@ -99,6 +99,14 @@ collected tests, which is reported as `no_tests`. For a Django checkout with
 labels, runs the repository's native test runner with its SQLite test settings,
 and records the executed command in the verification evidence.
 
+RootTrace persists the evidence graph and verification artifacts before final
+model synthesis. If the Lead still produces an invalid final report after its
+repair retry, RootTrace records `synthesis.invalid_report` and writes a valid
+`insufficient_evidence` report containing the actual verification results and
+high uncertainty. It does not retain unsupported regression or root-cause
+claims from the invalid response. The evaluation runner keeps such a case in
+`error` status so its fallback locations do not inflate localization coverage.
+
 Image or dependency preparation failure, or an exceeded preparation/wait
 deadline, makes valid verification steps `unverified` with the reason in
 `verification.json`. Invalid test targets and pytest options are rejected

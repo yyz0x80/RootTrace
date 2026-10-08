@@ -31,6 +31,7 @@ from roottrace.agents import (
     SynthesisError,
 )
 from roottrace.agents.schema import PlanBudgets
+from roottrace.agents.synthesis import failed_synthesis_report
 from roottrace.artifacts import (
     ARTIFACT_EVIDENCE_GRAPH,
     ARTIFACT_HYPOTHESES,
@@ -47,7 +48,7 @@ from roottrace.diagnostics import (
     project_diagnostics,
 )
 from roottrace.evidence.graph import EvidenceGraph
-from roottrace.evidence.schema import AgentRole
+from roottrace.evidence.schema import AgentRole, FindingStatus
 from roottrace.github import (
     GitHubClient,
     GitHubClientError,
@@ -409,25 +410,7 @@ def run_rca_pipeline(
         )
     _trace(trace, incident.id, "verification_end", run_result)
 
-    _trace(trace, incident.id, "synthesis_start", run_result)
-    synthesizer = LeadSynthesizer(
-        provider=provider_factory(),
-        usage=UsageTracker(),
-    )
-    report = synthesizer.synthesize(verification.graph, verification)
-    if synthesizer.diagnostics:
-        diagnostics = merge_diagnostics(
-            run_result.diagnostics,
-            synthesizer.diagnostics,
-        )
-        run_result = run_result.model_copy(
-            update={
-                "diagnostics": diagnostics,
-                "errors": project_diagnostics(diagnostics),
-            }
-        )
-    _trace(trace, incident.id, "synthesis_end", run_result)
-
+    # Keep executed verification auditable even if final model synthesis fails.
     writer = ArtifactWriter(output)
     writer.write_model(ARTIFACT_INCIDENT, incident)
     writer.write_model(ARTIFACT_INVESTIGATION_PLAN, run_result.plan)
@@ -452,12 +435,57 @@ def run_rca_pipeline(
             "preparation_error": environment_error,
         },
     )
+    _persist_agent_artifacts(writer, verification.graph)
+
+    _trace(trace, incident.id, "synthesis_start", run_result)
+    synthesis_usage = UsageTracker()
+    synthesizer = LeadSynthesizer(
+        provider=provider_factory(),
+        usage=synthesis_usage,
+    )
+    try:
+        report = synthesizer.synthesize(verification.graph, verification)
+    except SynthesisError as exc:
+        diagnostics = merge_diagnostics(
+            run_result.diagnostics,
+            [
+                PipelineDiagnostic(
+                    code="synthesis.invalid_report",
+                    stage="synthesis",
+                    severity=DiagnosticSeverity.RECOVERABLE,
+                    message=str(exc)[:500],
+                    agent=AgentRole.LEAD,
+                )
+            ],
+        )
+        run_result = run_result.model_copy(
+            update={
+                "status": FindingStatus.PARTIAL,
+                "diagnostics": diagnostics,
+                "errors": project_diagnostics(diagnostics),
+            }
+        )
+        report = failed_synthesis_report(
+            verification.graph, verification, synthesis_usage, str(exc),
+        )
+    if synthesizer.diagnostics:
+        diagnostics = merge_diagnostics(
+            run_result.diagnostics,
+            synthesizer.diagnostics,
+        )
+        run_result = run_result.model_copy(
+            update={
+                "diagnostics": diagnostics,
+                "errors": project_diagnostics(diagnostics),
+            }
+        )
+    _trace(trace, incident.id, "synthesis_end", run_result)
+
     writer.write_model(ARTIFACT_RCA_REPORT, report)
     (output / "rca_report.md").write_text(
         render_rca_markdown(report),
         encoding="utf-8",
     )
-    _persist_agent_artifacts(writer, verification.graph)
     artifacts = _persist_run_summary(
         writer,
         output,

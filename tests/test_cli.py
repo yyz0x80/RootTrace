@@ -588,6 +588,43 @@ def test_run_rca_pipeline_persists_synthesis_degradation_diagnostic(
     ]
 
 
+def test_invalid_final_synthesis_preserves_verification_in_degraded_report(
+    git_repo, tmp_path: Path,
+) -> None:
+    issue, ci_log = _issue_files(git_repo, tmp_path)
+    loaded = load_incident(issue, git_repo.repo, ci_log_path=ci_log)
+    payload = json.loads(_report_json())
+    payload["suspected_regression"] = {
+        "commit": git_repo.base_sha,
+        "summary": "unverified regression claim",
+    }
+    payload["top_k_locations"] = [{"path": "../outside.py"}]
+    invalid_response = json.dumps(payload)
+    output = tmp_path / "synthesis-failed"
+    before = capture_repository_fingerprint(git_repo.repo)
+
+    result = run_rca_pipeline(
+        loaded, git_repo.repo, output,
+        provider_factory=_scripted_factory([invalid_response, invalid_response]),
+        verification_backend="host",
+        log_sources={"ci.log": ci_log},
+    )
+
+    verification = json.loads((output / "verification.json").read_text())
+    report = json.loads((output / "rca_report.json").read_text())
+    summary = json.loads((output / "run_summary.json").read_text())
+    assert verification["results"]
+    assert report["verification"] == verification["results"]
+    assert report["conclusion"] == "insufficient_evidence"
+    assert report["suspected_regression"] is None
+    assert report["uncertainty"]["insufficient_evidence"] is True
+    assert "Final synthesis failed" in report["uncertainty"]["notes"][0]
+    assert report["usage"]["llm_calls"] == 2
+    assert result.run.status.value == "partial"
+    assert any(item["code"] == "synthesis.invalid_report" for item in summary["diagnostics"])
+    assert capture_repository_fingerprint(git_repo.repo) == before
+
+
 def test_run_rca_command_with_scripted_providers(
     git_repo,
     tmp_path: Path,

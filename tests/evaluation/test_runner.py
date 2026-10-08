@@ -7,6 +7,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fixtures import (
@@ -16,9 +17,11 @@ from fixtures import (
     write_json,
 )
 
+from evaluation.adapter import build_incident_input
 from evaluation.manifest import load_manifest
 from evaluation.metrics import CaseResult
 from evaluation.runner import (
+    InProcessRootTraceClient,
     RootTraceOutcome,
     _build_ablation_config,
     _make_run_client,
@@ -27,7 +30,7 @@ from evaluation.runner import (
     run_from_args,
 )
 from evaluation.variants import AblationConfig, AblationVariant, variant_settings
-from roottrace.diagnostics import DiagnosticSeverity
+from roottrace.diagnostics import DiagnosticSeverity, PipelineDiagnostic
 from roottrace.incident.schema import IncidentInput
 from roottrace.runtime.docker import DockerEnvironment, EnvironmentPreparationError
 
@@ -47,6 +50,48 @@ def test_real_runner_uses_official_images_unless_map_overrides(tmp_path: Path) -
     mapped = _make_run_client(settings, config, image_map)
     assert mapped._verification_swebench_auto is False
     assert mapped._verification_image_map == image_map
+
+
+def test_degraded_report_keeps_evaluation_case_failed(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    data_root, _ = _setup_data(tmp_path)
+    case = load_manifest(data_root / "manifests/smoke3.json").instances[0]
+    public = load_public_cases(data_root / "public/verified_public.jsonl")
+    incident = build_incident_input(public[case.instance_id]).incident
+    output = tmp_path / "degraded"
+    output.mkdir()
+
+    def fake_pipeline(*args, **kwargs):
+        del args, kwargs
+        (output / "rca_report.json").write_text(
+            '{"conclusion":"insufficient_evidence","verification":[]}',
+            encoding="utf-8",
+        )
+        return SimpleNamespace(
+            run=SimpleNamespace(
+                usage=None,
+                diagnostics=[PipelineDiagnostic(
+                    code="synthesis.invalid_report", stage="synthesis",
+                    severity=DiagnosticSeverity.RECOVERABLE,
+                    message="malformed final synthesis output",
+                )],
+            ),
+            report=SimpleNamespace(usage=None),
+        )
+
+    monkeypatch.setattr("roottrace.cli.run_rca_pipeline", fake_pipeline)
+    outcome = InProcessRootTraceClient().run(
+        case_id=case.instance_id,
+        repo=tmp_path,
+        incident=incident,
+        output_dir=output,
+        model="fake-model",
+    )
+
+    assert outcome.status == "error"
+    assert outcome.error == "malformed final synthesis output"
+    assert outcome.report["conclusion"] == "insufficient_evidence"
 
 
 def test_verification_preflight_reports_missing_dependency_without_running_rca(

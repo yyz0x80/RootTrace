@@ -216,11 +216,19 @@ class InProcessRootTraceClient:
         elapsed = time.monotonic() - started
         run_usage = result.run.usage
         report_usage = result.report.usage
+        synthesis_failure = next(
+            (
+                diagnostic for diagnostic in result.run.diagnostics
+                if diagnostic.code == "synthesis.invalid_report"
+            ),
+            None,
+        )
         calls = (run_usage.llm_calls if run_usage else 0) + (
             report_usage.llm_calls if report_usage else 0
         )
         return RootTraceOutcome(
-            status="completed",
+            status="error" if synthesis_failure else "completed",
+            error=synthesis_failure.message if synthesis_failure else None,
             diagnostics=list(result.run.diagnostics),
             report=_read_report_json(output_dir),
             latency_seconds=elapsed,
