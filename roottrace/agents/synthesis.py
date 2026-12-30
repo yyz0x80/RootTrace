@@ -24,6 +24,7 @@ from roottrace.evidence.schema import (
     AgentRole,
     HypothesisDisposition,
     SourceLocation,
+    UncertaintyLevel,
 )
 from roottrace.llm.usage import UsageTracker
 from roottrace.reporting.schema import (
@@ -157,6 +158,32 @@ def _fallback_top_k_locations(graph: EvidenceGraph) -> list[SourceLocation]:
         if len(locations) >= MAX_LOCATIONS:
             break
     return locations
+
+
+def failed_synthesis_report(
+    graph: EvidenceGraph,
+    verification: VerificationRun,
+    usage: UsageTracker,
+    error: str,
+) -> RCAReport:
+    """Preserve verified facts when the Lead cannot produce a valid report."""
+    return RCAReport.model_validate(
+        {
+            "id": f"rca-{graph.incident.id}",
+            "incident_id": graph.incident.id,
+            "evidence_graph": graph,
+            "conclusion": ReportConclusion.INSUFFICIENT_EVIDENCE,
+            "top_k_locations": _fallback_top_k_locations(graph),
+            "verification": verification.results,
+            "uncertainty": {
+                "level": UncertaintyLevel.HIGH,
+                "insufficient_evidence": True,
+                "notes": [f"Final synthesis failed: {error[:400]}"],
+            },
+            "timing": {"verification_seconds": verification.timing_seconds},
+            "usage": usage.snapshot(),
+        }
+    )
 
 
 def _build_report(

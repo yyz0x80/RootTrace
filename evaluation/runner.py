@@ -14,6 +14,7 @@ benchmark; ``--resume`` skips already-completed cases.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 import time
@@ -64,7 +65,9 @@ from roottrace.diagnostics import (
     project_diagnostics,
 )
 from roottrace.evidence.schema import AgentRole
+from roottrace.incident.builder import list_tracked_source_files
 from roottrace.incident.schema import IncidentInput
+from roottrace.runtime.sandbox import SandboxMetrics
 
 DEFAULT_DATA_ROOT = Path.home() / "Datasets" / "roottrace-swebench"
 OUTPUT_ROOT = Path("output")
@@ -136,12 +139,30 @@ class InProcessRootTraceClient:
         retriever: Any | None = None,
         history_excluded_ids: frozenset[str] = frozenset(),
         worker_concurrency: int = 3,
+        verification_image_map: Path | None = None,
+        verification_swebench_auto: bool = False,
+        verification_pull_missing: bool = False,
+        verification_bootstrap_pytest: bool = False,
+        verification_requirements: Path | None = None,
+        verification_index_url: str | None = None,
+        verification_preparation_timeout_seconds: int = 900,
+        verification_wait_seconds: int = 120,
+        verification_snapshot: str = "git_clone",
     ) -> None:
         self._enabled_roles = enabled_roles
         self._retrieval_mode = retrieval_mode
         self._retriever = retriever
         self._history_excluded_ids = history_excluded_ids
         self._worker_concurrency = worker_concurrency
+        self._verification_image_map = verification_image_map
+        self._verification_swebench_auto = verification_swebench_auto
+        self._verification_pull_missing = verification_pull_missing
+        self._verification_bootstrap_pytest = verification_bootstrap_pytest
+        self._verification_requirements = verification_requirements
+        self._verification_index_url = verification_index_url
+        self._verification_preparation_timeout_seconds = verification_preparation_timeout_seconds
+        self._verification_wait_seconds = verification_wait_seconds
+        self._verification_snapshot = verification_snapshot
 
     def run(
         self,
@@ -152,7 +173,8 @@ class InProcessRootTraceClient:
         output_dir: Path,
         model: str | None,
     ) -> RootTraceOutcome:
-        del case_id  # retained in the protocol for stable tracing
+        if case_id != incident.id:
+            raise ValueError("evaluation case and incident IDs differ")
         from roottrace.cli import run_rca_pipeline
         from roottrace.incident.loader import LoadedIncident
         from roottrace.llm.provider import create_provider_from_config
@@ -174,6 +196,16 @@ class InProcessRootTraceClient:
                 retriever=self._retriever,
                 retrieval_mode=self._retrieval_mode,
                 history_excluded_ids=self._history_excluded_ids,
+                verification_backend="docker",
+                verification_snapshot=self._verification_snapshot,
+                verification_image_map=self._verification_image_map,
+                verification_swebench_auto=self._verification_swebench_auto,
+                verification_pull_missing=self._verification_pull_missing,
+                verification_bootstrap_pytest=self._verification_bootstrap_pytest,
+                verification_requirements=self._verification_requirements,
+                verification_index_url=self._verification_index_url,
+                preparation_timeout_seconds=self._verification_preparation_timeout_seconds,
+                verification_wait_seconds=self._verification_wait_seconds,
             )
         except Exception as exc:  # noqa: BLE001 - isolate per-case RootTrace failures
             elapsed = time.monotonic() - started
@@ -185,11 +217,19 @@ class InProcessRootTraceClient:
         elapsed = time.monotonic() - started
         run_usage = result.run.usage
         report_usage = result.report.usage
+        synthesis_failure = next(
+            (
+                diagnostic for diagnostic in result.run.diagnostics
+                if diagnostic.code == "synthesis.invalid_report"
+            ),
+            None,
+        )
         calls = (run_usage.llm_calls if run_usage else 0) + (
             report_usage.llm_calls if report_usage else 0
         )
         return RootTraceOutcome(
-            status="completed",
+            status="error" if synthesis_failure else "completed",
+            error=synthesis_failure.message if synthesis_failure else None,
             diagnostics=list(result.run.diagnostics),
             report=_read_report_json(output_dir),
             latency_seconds=elapsed,
@@ -245,7 +285,9 @@ def _clean_predicted_path(value: str) -> str | None:
     return "/".join(parts)
 
 
-def extract_predicted_files(report: dict | None) -> list[str]:
+def extract_predicted_files(
+    report: dict | None, *, allowed_files: frozenset[str] | None = None,
+) -> list[str]:
     """Extract ordered predicted source files from an RCA report."""
     if not isinstance(report, dict):
         return []
@@ -262,6 +304,8 @@ def extract_predicted_files(report: dict | None) -> list[str]:
             continue
         path = _clean_predicted_path(raw)
         if path is None or path in seen:
+            continue
+        if allowed_files is not None and path not in allowed_files:
             continue
         seen.add(path)
         files.append(path)
@@ -328,8 +372,33 @@ def _run_case(
     )
     # Gold is read only after the RootTrace run has completed.
     gold_files = gold_store.gold_files(case.instance_id)
-    predicted = extract_predicted_files(outcome.report)
+    tracked_sources = frozenset(
+        list_tracked_source_files(workspace.repo, case.base_commit)
+    )
+    raw_predicted = extract_predicted_files(outcome.report)
+    predicted = extract_predicted_files(
+        outcome.report, allowed_files=tracked_sources,
+    )
+    sandbox_path = root_trace_out / "sandbox_metrics.json"
+    sandbox = (
+        SandboxMetrics.model_validate_json(sandbox_path.read_text(encoding="utf-8"))
+        if sandbox_path.is_file() else None
+    )
     diagnostics = list(outcome.diagnostics)
+    rejected = [path for path in raw_predicted if path not in tracked_sources]
+    if rejected:
+        diagnostics = merge_diagnostics(
+            diagnostics,
+            [PipelineDiagnostic(
+                code="evaluation.invalid_location",
+                stage="evaluation",
+                severity=DiagnosticSeverity.RECOVERABLE,
+                message=(
+                    "Top-K locations are not tracked source files at base commit: "
+                    f"{str(rejected)[:400]}"
+                ),
+            )],
+        )
     if outcome.status == "error":
         diagnostics = merge_diagnostics(
             diagnostics,
@@ -353,6 +422,7 @@ def _run_case(
         prompt_tokens=outcome.prompt_tokens,
         completion_tokens=outcome.completion_tokens,
         reasoning_tokens=outcome.reasoning_tokens,
+        sandbox=sandbox,
     )
     usage = None
     if (
@@ -382,6 +452,7 @@ def _run_case(
         latency_seconds=outcome.latency_seconds,
         llm_calls=outcome.llm_calls,
         usage=usage,
+        sandbox=sandbox,
         artifacts=_list_artifacts(root_trace_out),
     )
 
@@ -481,6 +552,58 @@ def _dry_run(
     return 0
 
 
+def _verification_preflight(
+    selected: list[ManifestCase],
+    image_map: Path | None,
+    config: AblationConfig,
+    requirements: Path | None = None,
+    index_url: str | None = None,
+) -> int:
+    """Resolve and inspect verification images without LLM calls or gold data."""
+    from roottrace.runtime.docker import (
+        DockerEnvironmentPreparer,
+        EnvironmentPreparationError,
+    )
+
+    unavailable = 0
+    for case in selected:
+        preparer = DockerEnvironmentPreparer(
+            instance_id=case.instance_id,
+            image_map=image_map,
+            swebench_image=image_map is None,
+            pull_missing=config.verification_pull_missing and image_map is None,
+            bootstrap_pytest=config.verification_bootstrap_pytest,
+            requirements=requirements,
+            index_url=index_url,
+            prefer_testbed_python=True,
+            timeout_seconds=config.verification_preparation_timeout_seconds,
+            wheels_parent=Path.cwd(),
+        )
+        try:
+            environment = preparer.prepare(case.base_commit)
+            record = {
+                "instance_id": case.instance_id,
+                "status": "ready",
+                "image_reference": environment.reference,
+                "image_digest": environment.digest,
+                "base_image_digest": environment.base_digest,
+                "image_platform": environment.platform,
+                "image_pulled": environment.pulled,
+                "python_executable": environment.python_executable,
+                "pytest_bootstrapped": environment.pytest_bootstrapped,
+                "image_cache_hit": environment.cache_hit,
+            }
+        except EnvironmentPreparationError as exc:
+            unavailable += 1
+            record = {
+                "instance_id": case.instance_id,
+                "status": "unverified",
+                "reason": str(exc),
+            }
+        print(json.dumps(record, sort_keys=True))
+    return 1 if unavailable else 0
+
+
 def _build_ablation_config(
     args: argparse.Namespace,
     manifest: RcaManifest,
@@ -505,6 +628,29 @@ def _build_ablation_config(
     base["history_excluded_ids"] = sorted(
         {case.instance_id for case in selected}
     )
+    image_map = getattr(args, "verification_image_map", None)
+    base["verification_image_mode"] = "map" if image_map else "auto"
+    base["verification_image_map_sha256"] = (
+        hashlib.sha256(Path(image_map).read_bytes()).hexdigest() if image_map else None
+    )
+    base["verification_pull_missing"] = not getattr(args, "no_verification_image_pull", False)
+    base["verification_bootstrap_pytest"] = not getattr(
+        args, "no_verification_pytest_bootstrap", False,
+    )
+    requirements = getattr(args, "verification_requirements", None)
+    index_url = getattr(args, "verification_index_url", None)
+    base["verification_requirements_sha256"] = (
+        hashlib.sha256(Path(requirements).read_bytes()).hexdigest()
+        if requirements else None
+    )
+    base["verification_index_url_sha256"] = (
+        hashlib.sha256(index_url.encode()).hexdigest() if index_url else None
+    )
+    base["verification_preparation_timeout_seconds"] = getattr(
+        args, "verification_preparation_timeout", 900,
+    )
+    base["verification_wait_seconds"] = getattr(args, "verification_wait_seconds", 120)
+    base["verification_snapshot"] = getattr(args, "verification_snapshot", "git_clone")
     return AblationConfig(**base)
 
 
@@ -552,6 +698,9 @@ def _build_retriever(config: AblationConfig):
 def _make_run_client(
     settings: VariantSettings,
     config: AblationConfig,
+    verification_image_map: Path | None = None,
+    verification_requirements: Path | None = None,
+    verification_index_url: str | None = None,
 ) -> RootTraceClient:
     """Build the RootTrace client for one ablation variant."""
     if settings.deterministic:
@@ -570,6 +719,15 @@ def _make_run_client(
         retriever=retriever,
         history_excluded_ids=frozenset(config.history_excluded_ids),
         worker_concurrency=config.worker_concurrency,
+        verification_image_map=verification_image_map,
+        verification_swebench_auto=verification_image_map is None,
+        verification_pull_missing=config.verification_pull_missing,
+        verification_bootstrap_pytest=config.verification_bootstrap_pytest,
+        verification_requirements=verification_requirements,
+        verification_index_url=verification_index_url,
+        verification_preparation_timeout_seconds=config.verification_preparation_timeout_seconds,
+        verification_wait_seconds=config.verification_wait_seconds,
+        verification_snapshot=config.verification_snapshot,
     )
 
 
@@ -658,6 +816,7 @@ def run_from_args(
         config_hash=ablation.config_hash(),
         budgets=ablation.budgets.model_dump(mode="json"),
         history_corpus=ablation.history_corpus,
+        verification_snapshot=ablation.verification_snapshot,
         root_trace_mode=(
             "deterministic_baseline" if settings.deterministic else "in_process"
         ),
@@ -665,6 +824,13 @@ def run_from_args(
 
     if args.dry_run:
         return _dry_run(selected, repo_cache)
+    if getattr(args, "verification_preflight", False):
+        image_map = getattr(args, "verification_image_map", None)
+        return _verification_preflight(
+            selected, Path(image_map) if image_map else None, ablation,
+            Path(args.verification_requirements) if getattr(args, "verification_requirements", None) else None,
+            getattr(args, "verification_index_url", None),
+        )
 
     output_dir = (
         OUTPUT_ROOT / f"rca-eval-{variant.value}"
@@ -686,7 +852,12 @@ def run_from_args(
             print(f"resume: skipping {len(results)} completed case(s)")
 
     active_client = (
-        client if client is not None else _make_run_client(settings, ablation)
+        client if client is not None else _make_run_client(
+            settings, ablation,
+            Path(args.verification_image_map) if getattr(args, "verification_image_map", None) else None,
+            Path(args.verification_requirements) if getattr(args, "verification_requirements", None) else None,
+            getattr(args, "verification_index_url", None),
+        )
     )
     gold_store = GoldStore(gold_path)
     for case in selected:
@@ -763,6 +934,38 @@ def build_parser() -> argparse.ArgumentParser:
         help="local git mirror cache (default: <data-root>/repos)",
     )
     parser.add_argument(
+        "--verification-image-map", type=Path, default=None,
+        help="JSON map from instance_id to image, base_commit, and platform",
+    )
+    parser.add_argument(
+        "--no-verification-image-pull", action="store_true",
+        help="resolve official SWE-bench image names but use only local images",
+    )
+    parser.add_argument(
+        "--no-verification-pytest-bootstrap", action="store_true",
+        help="leave images lacking pytest unverified without installing pinned wheels",
+    )
+    parser.add_argument(
+        "--verification-requirements", type=Path, default=None,
+        help="hash-pinned, universal-wheel project dependency lock",
+    )
+    parser.add_argument(
+        "--verification-index-url", default=None,
+        help="HTTPS package index used only during image preparation",
+    )
+    parser.add_argument(
+        "--verification-preparation-timeout", type=_positive_int, default=900,
+        help="total seconds allowed for image pull and environment preflight",
+    )
+    parser.add_argument(
+        "--verification-wait-seconds", type=_positive_int, default=120,
+        help="seconds to wait for preparation after RCA investigation",
+    )
+    parser.add_argument(
+        "--verification-snapshot", choices=("git_clone", "cow_auto"),
+        default="git_clone", help="disposable verification worktree method",
+    )
+    parser.add_argument(
         "--gold-path",
         type=Path,
         default=None,
@@ -792,6 +995,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run",
         action="store_true",
         help="validate manifest/public metadata/repo mirrors without running",
+    )
+    parser.add_argument(
+        "--verification-preflight", action="store_true",
+        help="resolve/pull images and check commit, Python, and pytest without LLM calls",
     )
     parser.add_argument(
         "--resume",

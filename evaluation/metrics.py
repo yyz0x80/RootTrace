@@ -19,6 +19,7 @@ from roottrace.diagnostics import (
     diagnostics_from_legacy,
     project_diagnostics,
 )
+from roottrace.runtime.sandbox import SandboxMetrics
 
 MAX_PREDICTED_FILES = 10
 CASE_RESULT_SCHEMA_VERSION = "1.1"
@@ -48,6 +49,7 @@ class CaseMetrics(BaseModel):
     completion_tokens: int | None = None
     reasoning_tokens: int | None = None
     total_tokens: int | None = None
+    sandbox: SandboxMetrics | None = None
 
 
 class CaseResult(BaseModel):
@@ -70,6 +72,7 @@ class CaseResult(BaseModel):
     llm_calls: int | None = None
     usage: dict | None = None
     artifacts: list[str] = Field(default_factory=list)
+    sandbox: SandboxMetrics | None = None
 
     @model_validator(mode="after")
     def _project_legacy_errors(self) -> CaseResult:
@@ -106,6 +109,12 @@ class AggregateMetrics(BaseModel):
     mean_reasoning_tokens_per_case: float | None = None
     reasoning_token_cases: int = 0
     null_reasoning_cases: int = 0
+    sandbox_setup_p50_seconds: float | None = None
+    sandbox_setup_p95_seconds: float | None = None
+    sandbox_setup_disk_delta_p50_bytes: float | None = None
+    sandbox_fallback_cases: int = 0
+    sandbox_setup_failures: int = 0
+    sandbox_source_mutations: int = 0
 
 
 class EvalMetrics(BaseModel):
@@ -167,6 +176,7 @@ def compute_case_metrics(
     prompt_tokens: int | None = None,
     completion_tokens: int | None = None,
     reasoning_tokens: int | None = None,
+    sandbox: SandboxMetrics | None = None,
 ) -> CaseMetrics:
     """Compute one case's localization metrics deterministically."""
     predicted = normalize_predicted_files(predicted_files)
@@ -216,6 +226,7 @@ def compute_case_metrics(
         completion_tokens=completion_tokens,
         reasoning_tokens=reasoning_tokens,
         total_tokens=total_tokens,
+        sandbox=sandbox,
     )
 
 
@@ -257,11 +268,13 @@ def compute_eval_metrics(results: list[CaseResult]) -> EvalMetrics:
             prompt_tokens=(result.usage or {}).get("prompt_tokens"),
             completion_tokens=(result.usage or {}).get("completion_tokens"),
             reasoning_tokens=(result.usage or {}).get("reasoning_tokens"),
+            sandbox=result.sandbox,
         )
         for result in ordered
     ]
     total = len(per_case)
     covered = [case for case in per_case if case.covered]
+    sandbox_cases = [case.sandbox for case in per_case if case.sandbox is not None]
 
     token_values = [case.total_tokens for case in covered if case.total_tokens is not None]
     reasoning_values = [
@@ -319,5 +332,18 @@ def compute_eval_metrics(results: list[CaseResult]) -> EvalMetrics:
         null_reasoning_cases=sum(
             1 for case in covered if case.reasoning_tokens is None
         ),
+        sandbox_setup_p50_seconds=_percentile(
+            [item.setup_seconds for item in sandbox_cases if item.setup_seconds is not None], 50,
+        ),
+        sandbox_setup_p95_seconds=_percentile(
+            [item.setup_seconds for item in sandbox_cases if item.setup_seconds is not None], 95,
+        ),
+        sandbox_setup_disk_delta_p50_bytes=_percentile(
+            [float(item.setup_disk_delta_bytes) for item in sandbox_cases
+             if item.setup_disk_delta_bytes is not None], 50,
+        ),
+        sandbox_fallback_cases=sum(item.fallback_reason is not None for item in sandbox_cases),
+        sandbox_setup_failures=sum(item.setup_status == "error" for item in sandbox_cases),
+        sandbox_source_mutations=sum(item.source_unchanged is False for item in sandbox_cases),
     )
     return EvalMetrics(aggregate=aggregate, per_case=per_case)

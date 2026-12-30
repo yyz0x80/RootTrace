@@ -74,6 +74,36 @@ class VerificationRun(BaseModel):
     timing_seconds: float | None = Field(default=None, ge=0)
 
 
+def unavailable_verification(graph: EvidenceGraph, reason: str) -> VerificationRun:
+    """Record skipped verification when no disposable sandbox could be created."""
+    results: list[VerificationResult] = []
+    for hypothesis in graph.hypotheses:
+        for step in hypothesis.verification_plan:
+            if len(results) >= 10:
+                break
+            results.append(
+                VerificationResult(
+                    id=f"ver-{hypothesis.id}-{len(results) + 1:03d}",
+                    hypothesis_id=hypothesis.id,
+                    command=step.command,
+                    status=VerificationStatus.ERROR,
+                    outcome=VerificationOutcome.UNVERIFIED,
+                    output_excerpt=_cap(reason),
+                )
+            )
+    updated_graph = graph.model_copy(
+        update={
+            "hypotheses": [
+                hypothesis.model_copy(
+                    update={"disposition": HypothesisDisposition.UNVERIFIED}
+                )
+                for hypothesis in graph.hypotheses
+            ]
+        }
+    )
+    return VerificationRun(graph=updated_graph, results=results, timing_seconds=0.0)
+
+
 class RuntimeTestVerifier:
     """Execute hypothesis verification plans inside the disposable sandbox."""
 
@@ -186,15 +216,21 @@ class RuntimeTestVerifier:
         output = "\n".join(
             part for part in (sandbox_result.stdout, sandbox_result.stderr) if part
         )
+        if sandbox_result.executed_command:
+            output = f"Executed: {sandbox_result.executed_command}\n{output}"
         item = EvidenceItem(
             id=f"ev-runtime_test-{len(self._seen_evidence_ids) + 1:03d}",
             agent=AgentRole.RUNTIME_TEST,
             kind=EvidenceKind.TEST_RESULT,
             observation=f"{command}: {classification.value if classification else 'invalid_result'} ({reason})",
             provenance=Provenance(
-                source="verification_sandbox",
+                source=(
+                    f"docker:{self.sandbox.docker_environment.digest}"
+                    if self.sandbox.docker_environment is not None
+                    else "verification_sandbox"
+                ),
                 tool="runtime_test",
-                command=command,
+                command=sandbox_result.executed_command or command,
                 commit=self.sandbox.head_sha,
             ),
             excerpt=_cap(output),

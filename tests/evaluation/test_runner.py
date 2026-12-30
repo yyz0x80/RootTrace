@@ -7,6 +7,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fixtures import (
@@ -16,17 +17,163 @@ from fixtures import (
     write_json,
 )
 
+from evaluation.adapter import build_incident_input
+from evaluation.manifest import load_manifest
 from evaluation.metrics import CaseResult
 from evaluation.runner import (
+    InProcessRootTraceClient,
     RootTraceOutcome,
+    _build_ablation_config,
+    _make_run_client,
     extract_predicted_files,
     load_public_cases,
     run_from_args,
 )
-from roottrace.diagnostics import DiagnosticSeverity
+from evaluation.variants import AblationConfig, AblationVariant, variant_settings
+from roottrace.diagnostics import DiagnosticSeverity, PipelineDiagnostic
 from roottrace.incident.schema import IncidentInput
+from roottrace.runtime.docker import DockerEnvironment, EnvironmentPreparationError
 
 _REPO = "acme/demo"
+
+
+def test_real_runner_uses_official_images_unless_map_overrides(tmp_path: Path) -> None:
+    variant = AblationVariant.THREE_SPECIALISTS_RETRIEVAL_OFF
+    config = AblationConfig(variant=variant, verification_pull_missing=False)
+    settings = variant_settings(variant)
+    automatic = _make_run_client(settings, config)
+    assert automatic._verification_swebench_auto is True
+    assert automatic._verification_pull_missing is False
+    assert automatic._verification_bootstrap_pytest is True
+    image_map = tmp_path / "images.json"
+    image_map.write_text("{}", encoding="utf-8")
+    mapped = _make_run_client(settings, config, image_map)
+    assert mapped._verification_swebench_auto is False
+    assert mapped._verification_image_map == image_map
+
+
+def test_degraded_report_keeps_evaluation_case_failed(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    data_root, _ = _setup_data(tmp_path)
+    case = load_manifest(data_root / "manifests/smoke3.json").instances[0]
+    public = load_public_cases(data_root / "public/verified_public.jsonl")
+    incident = build_incident_input(public[case.instance_id]).incident
+    output = tmp_path / "degraded"
+    output.mkdir()
+
+    def fake_pipeline(*args, **kwargs):
+        del args, kwargs
+        (output / "rca_report.json").write_text(
+            '{"conclusion":"insufficient_evidence","verification":[]}',
+            encoding="utf-8",
+        )
+        return SimpleNamespace(
+            run=SimpleNamespace(
+                usage=None,
+                diagnostics=[PipelineDiagnostic(
+                    code="synthesis.invalid_report", stage="synthesis",
+                    severity=DiagnosticSeverity.RECOVERABLE,
+                    message="malformed final synthesis output",
+                )],
+            ),
+            report=SimpleNamespace(usage=None),
+        )
+
+    monkeypatch.setattr("roottrace.cli.run_rca_pipeline", fake_pipeline)
+    outcome = InProcessRootTraceClient().run(
+        case_id=case.instance_id,
+        repo=tmp_path,
+        incident=incident,
+        output_dir=output,
+        model="fake-model",
+    )
+
+    assert outcome.status == "error"
+    assert outcome.error == "malformed final synthesis output"
+    assert outcome.report["conclusion"] == "insufficient_evidence"
+
+
+def test_verification_preflight_reports_missing_dependency_without_running_rca(
+    tmp_path: Path, monkeypatch, capsys,
+) -> None:
+    data_root, _ = _setup_data(tmp_path)
+    output = tmp_path / "preflight-out"
+    calls: list[str] = []
+
+    def fake_prepare(self, base_commit):
+        assert self.bootstrap_pytest is True
+        assert self.prefer_testbed_python is True
+        calls.append(self.instance_id)
+        if len(calls) == 1:
+            return DockerEnvironment("sha256:" + "a" * 64, "sha256:" + "b" * 64,
+                                     "linux/amd64", "Python 3.8", "key",
+                                     "swebench/example:latest", False)
+        raise EnvironmentPreparationError("verification image lacks pytest")
+
+    monkeypatch.setattr("roottrace.runtime.docker.DockerEnvironmentPreparer.prepare", fake_prepare)
+    client = FakeRootTraceClient()
+    result = run_from_args(_args(
+        data_root, output, max_cases=2, verification_preflight=True,
+        no_verification_image_pull=True,
+    ), client=client)
+    records = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert result == 1
+    assert [record["status"] for record in records] == ["ready", "unverified"]
+    assert "lacks pytest" in records[1]["reason"]
+    assert len(calls) == 2
+    assert client.received == []
+    assert not output.exists()
+
+
+def test_image_map_contents_are_part_of_resume_config(tmp_path: Path) -> None:
+    data_root, _ = _setup_data(tmp_path)
+    manifest_path = data_root / "manifests" / "smoke3.json"
+    manifest = load_manifest(manifest_path)
+    image_map = tmp_path / "images.json"
+    args = _args(data_root, tmp_path / "out", verification_image_map=image_map)
+    image_map.write_text('{"case":"first"}', encoding="utf-8")
+    first = _build_ablation_config(args, manifest, manifest_path, list(manifest.instances))
+    image_map.write_text('{"case":"second"}', encoding="utf-8")
+    second = _build_ablation_config(args, manifest, manifest_path, list(manifest.instances))
+    assert first.config_hash() != second.config_hash()
+
+
+def test_pytest_bootstrap_policy_changes_resume_config(tmp_path: Path) -> None:
+    data_root, _ = _setup_data(tmp_path)
+    manifest_path = data_root / "manifests" / "smoke3.json"
+    manifest = load_manifest(manifest_path)
+    selected = list(manifest.instances)
+    enabled = _build_ablation_config(
+        _args(data_root, tmp_path / "out"), manifest, manifest_path, selected,
+    )
+    disabled = _build_ablation_config(
+        _args(data_root, tmp_path / "out", no_verification_pytest_bootstrap=True),
+        manifest, manifest_path, selected,
+    )
+    assert enabled.verification_bootstrap_pytest is True
+    assert disabled.verification_bootstrap_pytest is False
+    assert enabled.config_hash() != disabled.config_hash()
+
+
+def test_verification_requirements_are_forwarded_and_hashed(tmp_path: Path) -> None:
+    data_root, _ = _setup_data(tmp_path)
+    manifest_path = data_root / "manifests" / "smoke3.json"
+    manifest = load_manifest(manifest_path)
+    lock = tmp_path / "verification.lock"
+    lock.write_text("example==1.0 --hash=sha256:" + "a" * 64 + "\n")
+    args = _args(
+        data_root, tmp_path / "out", verification_requirements=lock,
+        verification_index_url="https://example.invalid/simple",
+    )
+    first = _build_ablation_config(args, manifest, manifest_path, list(manifest.instances))
+    client = _make_run_client(variant_settings(first.variant), first, None, lock,
+                              args.verification_index_url)
+    assert client._verification_requirements == lock
+    assert client._verification_index_url == args.verification_index_url
+    lock.write_text("example==2.0 --hash=sha256:" + "b" * 64 + "\n")
+    second = _build_ablation_config(args, manifest, manifest_path, list(manifest.instances))
+    assert first.config_hash() != second.config_hash()
 
 
 class FakeRootTraceClient:
@@ -171,6 +318,30 @@ def test_runner_completes_cases_and_writes_artifacts(tmp_path) -> None:
     assert metrics["aggregate"]["reasoning_token_cases"] == 0
     assert metrics["aggregate"]["null_reasoning_cases"] == 2
     assert (output_dir / "report.md").is_file()
+
+
+def test_runner_filters_untracked_predictions_before_scoring(tmp_path) -> None:
+    data_root, _ = _setup_data(tmp_path)
+    output_dir = tmp_path / "out"
+    client = FakeRootTraceClient(predictions={
+        "acme__demo-1": [".pkg/mod.py", "pkg/mod.py"],
+        "acme__demo-2": ["pkg/future.py"],
+    })
+
+    assert run_from_args(_args(data_root, output_dir), client=client) == 0
+
+    first = CaseResult.model_validate_json(
+        (output_dir / "cases/acme__demo-1/result.json").read_text()
+    )
+    second = CaseResult.model_validate_json(
+        (output_dir / "cases/acme__demo-2/result.json").read_text()
+    )
+    assert first.predicted_files == ["pkg/mod.py"]
+    assert first.metrics.top_1_file_accuracy is True
+    assert second.predicted_files == []
+    assert second.metrics.invalid_output is True
+    assert any(d.code == "evaluation.invalid_location" for d in first.diagnostics)
+    assert any(d.code == "evaluation.invalid_location" for d in second.diagnostics)
 
 
 def test_reasoning_tokens_flow_into_case_and_aggregate_metrics(tmp_path) -> None:

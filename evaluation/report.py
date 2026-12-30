@@ -31,6 +31,7 @@ class EvalRunConfig(BaseModel):
     config_hash: str = ""
     budgets: dict = Field(default_factory=dict)
     history_corpus: str | None = None
+    verification_snapshot: str = "git_clone"
 
 
 def metrics_document(metrics: EvalMetrics, config: EvalRunConfig) -> dict:
@@ -76,6 +77,7 @@ def render_markdown(metrics: EvalMetrics, config: EvalRunConfig) -> str:
         f"| config hash | {config.config_hash or 'n/a'} |",
         f"| budgets | {config.budgets or 'n/a'} |",
         f"| history corpus | {config.history_corpus or 'n/a'} |",
+        f"| verification snapshot | {config.verification_snapshot} |",
         "",
         "## Aggregate metrics",
         "",
@@ -102,6 +104,12 @@ def render_markdown(metrics: EvalMetrics, config: EvalRunConfig) -> str:
         f"| mean reasoning tokens/case | {_format_rate(aggregate.mean_reasoning_tokens_per_case)} |",
         f"| reasoning token cases | {aggregate.reasoning_token_cases} |",
         f"| null reasoning token cases | {aggregate.null_reasoning_cases} |",
+        f"| sandbox setup P50 (s) | {_format_seconds(aggregate.sandbox_setup_p50_seconds)} |",
+        f"| sandbox setup P95 (s) | {_format_seconds(aggregate.sandbox_setup_p95_seconds)} |",
+        f"| sandbox setup disk delta P50 (bytes) | {aggregate.sandbox_setup_disk_delta_p50_bytes if aggregate.sandbox_setup_disk_delta_p50_bytes is not None else 'n/a'} |",
+        f"| sandbox fallbacks | {aggregate.sandbox_fallback_cases} |",
+        f"| sandbox setup failures | {aggregate.sandbox_setup_failures} |",
+        f"| sandbox source mutations | {aggregate.sandbox_source_mutations} |",
         "",
         "## Per-case results",
         "",

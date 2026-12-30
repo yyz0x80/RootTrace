@@ -45,6 +45,25 @@ The existing smoke3 run is:
 python -m evaluation.runner
 ```
 
+For model-free Docker environment preflight, run:
+
+```bash
+python -m evaluation.runner --verification-preflight --max-cases 1
+```
+
+The real runner automatically resolves each official SWE-bench instance image,
+reuses a local copy or pulls the missing `linux/amd64` image from the
+`swebench` Docker Hub namespace, and checks the target commit and Python.
+If pytest is missing, it downloads a fixed set of hash-pinned wheels from PyPI,
+installs them offline into a RootTrace-owned cached derivative image, and
+checks pytest again. `--no-verification-image-pull` disables image pulls;
+`--no-verification-pytest-bootstrap` disables dependency downloads and setup.
+An unavailable image or failed dependency setup yields an explicit `unverified`
+verification result; the RCA report still completes. Preflight exits 1 when
+any selected image is not ready. A local image map can override resolution with
+`--verification-image-map PATH`; mapped images need matching base-commit labels.
+See [Docker verification](../docs/docker-verification.md).
+
 The runner defaults to the smoke3 manifest, the data-root above, and the
 `three_specialists_retrieval_off` variant. A configured model can be supplied
 for a real run:
@@ -66,6 +85,13 @@ Useful controls include:
 --output-dir PATH     output directory (default: output/rca-eval-<variant>)
 --history-corpus PATH optional historical RCA JSONL for retrieval variants
 --history-index PATH  optional persisted historical index
+--verification-preflight        check images without model calls
+--no-verification-image-pull    use local images only
+--no-verification-pytest-bootstrap  skip automatic pytest setup
+--verification-image-map PATH   override automatic official image selection
+--verification-requirements PATH  hash-pinned universal-wheel dependency lock
+--verification-index-url URL    HTTPS package index for that lock
+--verification-snapshot MODE     git_clone (default) or cow_auto on macOS
 ```
 
 Before a development-subset run, validate its inputs without model calls:
@@ -113,6 +139,12 @@ Gold File Recall@5, coverage, invalid-output rate, latency P50/P95, model-call
 counts, and exact/null token-usage observations. These are file-localization
 metrics, not natural-language RCA accuracy. Missing usage remains `null` and
 is never treated as zero.
+
+Test commands are validated against the complete pytest-style test-file list
+tracked at the target base commit; the prompt receives only a ranked shortlist.
+Final Top-K predictions and evaluator scoring accept only non-test Python files
+tracked at that commit. Rejected paths are recorded as diagnostics, and a
+completed case with no valid prediction counts as an invalid output.
 
 The fixed development manifest can be selected reproducibly with
 `python -m evaluation.select_manifest`; see `--help` for the source

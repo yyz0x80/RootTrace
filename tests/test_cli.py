@@ -21,6 +21,7 @@ from roottrace.github import parse_github_resource_url
 from roottrace.incident.loader import load_incident
 from roottrace.llm.schema import AssistantTurn, ToolCall
 from roottrace.reporting.renderer import render_rca_markdown
+from roottrace.runtime.sandbox import RuntimeVerificationSandbox, SandboxSetupError
 from roottrace.runtime.workspace import capture_repository_fingerprint
 
 
@@ -320,7 +321,8 @@ def test_analyze_command_routes_prepared_github_input_to_existing_pipeline(
 
     captured: dict[str, Any] = {}
 
-    def fake_pipeline(loaded, repo, output_dir, *, provider_factory):
+    def fake_pipeline(loaded, repo, output_dir, *, provider_factory, verification_image):
+        assert verification_image is None
         captured.update(
             loaded=loaded,
             repo=repo,
@@ -374,6 +376,7 @@ def test_run_rca_pipeline_end_to_end(git_repo, tmp_path: Path) -> None:
         git_repo.repo,
         output_dir,
         provider_factory=factory,
+        verification_backend="host",
         budgets=PlanBudgets(),
         log_sources={"ci.log": ci_log},
     )
@@ -431,6 +434,120 @@ def test_run_rca_pipeline_end_to_end(git_repo, tmp_path: Path) -> None:
     assert before.model_dump(mode="json") == after.model_dump(mode="json")
 
 
+def test_missing_docker_image_keeps_report_and_records_unverified(
+    git_repo, tmp_path: Path,
+) -> None:
+    issue, ci_log = _issue_files(git_repo, tmp_path)
+    loaded = load_incident(issue, git_repo.repo, ci_log_path=ci_log)
+    payload = json.loads(_report_json())
+    payload["conclusion"] = "insufficient_evidence"
+    payload["ranked_causes"] = []
+    payload["causal_chain"] = []
+    payload["fix_recommendation"] = None
+    payload["uncertainty"] = {
+        "level": "high", "insufficient_evidence": True,
+        "notes": ["runtime test could not execute"],
+    }
+    output = tmp_path / "docker-out"
+    result = run_rca_pipeline(
+        loaded, git_repo.repo, output,
+        provider_factory=_scripted_factory([json.dumps(payload)]),
+        log_sources={"ci.log": ci_log},
+        verification_backend="docker",
+        verification_image=None,
+    )
+    assert result.verification.results[0].outcome.value == "unverified"
+    assert "no valid verification image" in result.verification.results[0].output_excerpt
+    environment = json.loads((output / "verification_environment.json").read_text())
+    assert environment["backend"] == "docker"
+    assert environment["image_digest"] is None
+    assert "no valid verification image" in environment["preparation_error"]
+    assert (output / "rca_report.json").is_file()
+
+
+def test_sandbox_setup_failure_keeps_uncertain_report(
+    git_repo, tmp_path: Path, monkeypatch,
+) -> None:
+    def fail_clone(self):
+        raise SandboxSetupError(
+            "verification sandbox git clone failed "
+            "(exit=128, free_disk_mib=0): No space left on device"
+        )
+
+    monkeypatch.setattr(RuntimeVerificationSandbox, "_clone_and_checkout", fail_clone)
+    issue, ci_log = _issue_files(git_repo, tmp_path)
+    loaded = load_incident(issue, git_repo.repo, ci_log_path=ci_log)
+    payload = json.loads(_report_json())
+    payload["conclusion"] = "insufficient_evidence"
+    payload["ranked_causes"] = []
+    payload["causal_chain"] = []
+    payload["fix_recommendation"] = None
+    output = tmp_path / "sandbox-failed"
+    before = capture_repository_fingerprint(git_repo.repo)
+
+    result = run_rca_pipeline(
+        loaded, git_repo.repo, output,
+        provider_factory=_scripted_factory([json.dumps(payload)]),
+        log_sources={"ci.log": ci_log},
+        verification_backend="host",
+    )
+
+    assert result.report.conclusion.value == "insufficient_evidence"
+    assert result.verification.results[0].outcome.value == "unverified"
+    assert result.verification.results[0].evidence_ids == []
+    assert result.verification.evidence == []
+    assert result.verification.graph.hypotheses[0].disposition.value == "unverified"
+    assert "No space left on device" in result.verification.results[0].output_excerpt
+    summary = json.loads((output / "run_summary.json").read_text())
+    assert any(
+        item["code"] == "verification.sandbox_setup_failed"
+        for item in summary["diagnostics"]
+    )
+    assert (output / "rca_report.json").is_file()
+    assert capture_repository_fingerprint(git_repo.repo) == before
+
+
+def test_failed_pytest_bootstrap_keeps_report_and_records_unverified(
+    git_repo, tmp_path: Path, monkeypatch,
+) -> None:
+    from roottrace.runtime.docker import (
+        DockerEnvironmentPreparer,
+        EnvironmentPreparationError,
+    )
+
+    def failed_prepare(self, base_commit):
+        assert self.bootstrap_pytest is True
+        raise EnvironmentPreparationError("pinned pytest wheel download unavailable")
+
+    monkeypatch.setattr(DockerEnvironmentPreparer, "prepare", failed_prepare)
+    issue, ci_log = _issue_files(git_repo, tmp_path)
+    loaded = load_incident(issue, git_repo.repo, ci_log_path=ci_log)
+    payload = json.loads(_report_json())
+    payload["conclusion"] = "insufficient_evidence"
+    payload["ranked_causes"] = []
+    payload["causal_chain"] = []
+    payload["fix_recommendation"] = None
+    payload["uncertainty"] = {
+        "level": "high", "insufficient_evidence": True,
+        "notes": ["runtime test could not execute"],
+    }
+    output = tmp_path / "bootstrap-failed"
+    result = run_rca_pipeline(
+        loaded, git_repo.repo, output,
+        provider_factory=_scripted_factory([json.dumps(payload)]),
+        log_sources={"ci.log": ci_log},
+        verification_backend="docker",
+        verification_bootstrap_pytest=True,
+    )
+    assert result.verification.results[0].outcome.value == "unverified"
+    assert "pinned pytest wheel download unavailable" in (
+        result.verification.results[0].output_excerpt
+    )
+    environment = json.loads((output / "verification_environment.json").read_text())
+    assert "pinned pytest wheel download unavailable" in environment["preparation_error"]
+    assert (output / "rca_report.json").is_file()
+
+
 def test_run_rca_pipeline_persists_synthesis_degradation_diagnostic(
     git_repo,
     tmp_path: Path,
@@ -453,6 +570,7 @@ def test_run_rca_pipeline_persists_synthesis_degradation_diagnostic(
         provider_factory=_scripted_factory(
             [invalid_response, invalid_response]
         ),
+        verification_backend="host",
         budgets=PlanBudgets(),
         log_sources={"ci.log": ci_log},
     )
@@ -468,6 +586,72 @@ def test_run_rca_pipeline_persists_synthesis_degradation_diagnostic(
     assert summary["errors"] == [
         "Invalid suspected_regression was removed after synthesis repair failed"
     ]
+
+
+def test_run_rca_pipeline_filters_untracked_top_k_locations(
+    git_repo, tmp_path: Path,
+) -> None:
+    issue, ci_log = _issue_files(git_repo, tmp_path)
+    loaded = load_incident(issue, git_repo.repo, ci_log_path=ci_log)
+    payload = json.loads(_report_json())
+    payload["top_k_locations"] = [
+        {"path": ".pkg/calc.py"},
+        {"path": "tests/test_calc.py"},
+        {"path": "pkg/calc.py"},
+    ]
+    output = tmp_path / "filtered-locations"
+
+    result = run_rca_pipeline(
+        loaded, git_repo.repo, output,
+        provider_factory=_scripted_factory([json.dumps(payload)]),
+        verification_backend="host",
+        log_sources={"ci.log": ci_log},
+    )
+
+    assert [loc.path for loc in result.report.top_k_locations] == ["pkg/calc.py"]
+    persisted = json.loads((output / "rca_report.json").read_text())
+    assert [loc["path"] for loc in persisted["top_k_locations"]] == ["pkg/calc.py"]
+    assert any(
+        diagnostic.code == "synthesis.invalid_location"
+        for diagnostic in result.run.diagnostics
+    )
+
+
+def test_invalid_final_synthesis_preserves_verification_in_degraded_report(
+    git_repo, tmp_path: Path,
+) -> None:
+    issue, ci_log = _issue_files(git_repo, tmp_path)
+    loaded = load_incident(issue, git_repo.repo, ci_log_path=ci_log)
+    payload = json.loads(_report_json())
+    payload["suspected_regression"] = {
+        "commit": git_repo.base_sha,
+        "summary": "unverified regression claim",
+    }
+    payload["top_k_locations"] = [{"path": "../outside.py"}]
+    invalid_response = json.dumps(payload)
+    output = tmp_path / "synthesis-failed"
+    before = capture_repository_fingerprint(git_repo.repo)
+
+    result = run_rca_pipeline(
+        loaded, git_repo.repo, output,
+        provider_factory=_scripted_factory([invalid_response, invalid_response]),
+        verification_backend="host",
+        log_sources={"ci.log": ci_log},
+    )
+
+    verification = json.loads((output / "verification.json").read_text())
+    report = json.loads((output / "rca_report.json").read_text())
+    summary = json.loads((output / "run_summary.json").read_text())
+    assert verification["results"]
+    assert report["verification"] == verification["results"]
+    assert report["conclusion"] == "insufficient_evidence"
+    assert report["suspected_regression"] is None
+    assert report["uncertainty"]["insufficient_evidence"] is True
+    assert "Final synthesis failed" in report["uncertainty"]["notes"][0]
+    assert report["usage"]["llm_calls"] == 2
+    assert result.run.status.value == "partial"
+    assert any(item["code"] == "synthesis.invalid_report" for item in summary["diagnostics"])
+    assert capture_repository_fingerprint(git_repo.repo) == before
 
 
 def test_run_rca_command_with_scripted_providers(
@@ -493,6 +677,8 @@ def test_run_rca_command_with_scripted_providers(
             str(issue),
             "--model",
             "fake-model",
+            "--verification-backend",
+            "host",
             "--output-dir",
             str(output_dir),
             "--ci-log",
@@ -528,6 +714,7 @@ def test_renderer_is_deterministic(git_repo, tmp_path: Path) -> None:
         git_repo.repo,
         tmp_path / "render-out",
         provider_factory=_scripted_factory(),
+        verification_backend="host",
     )
     first = render_rca_markdown(result.report)
     second = render_rca_markdown(result.report)

@@ -10,6 +10,29 @@ from evaluation.metrics import (
     compute_case_metrics,
     compute_eval_metrics,
 )
+from roottrace.runtime.sandbox import SandboxMetrics
+
+
+def test_sandbox_metrics_aggregate_includes_fallback_and_failure() -> None:
+    first = _result("a", ["src/a.py"], ["src/a.py"])
+    first.sandbox = SandboxMetrics(
+        requested_method="cow_auto", actual_method="cow_clonefile",
+        setup_status="completed", setup_seconds=1.0,
+        setup_disk_delta_bytes=100, source_unchanged=True,
+    )
+    second = _result("b", [], ["src/b.py"], status="error")
+    second.sandbox = SandboxMetrics(
+        requested_method="cow_auto", actual_method="git_clone",
+        fallback_reason="clonefile_unavailable", setup_status="error",
+        setup_seconds=3.0, setup_disk_delta_bytes=300,
+        source_unchanged=True,
+    )
+    aggregate = compute_eval_metrics([first, second]).aggregate
+    assert aggregate.sandbox_setup_p50_seconds == 2.0
+    assert aggregate.sandbox_setup_disk_delta_p50_bytes == 200.0
+    assert aggregate.sandbox_fallback_cases == 1
+    assert aggregate.sandbox_setup_failures == 1
+    assert aggregate.sandbox_source_mutations == 0
 
 
 def _result(
